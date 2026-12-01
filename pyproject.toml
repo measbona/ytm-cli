@@ -1,0 +1,24 @@
+[project]
+name = "ytm-cli"
+version = "0.1.0"
+description = "Control YouTube Music from your terminal"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "playwright>=1.45",
+    "ytmusicapi>=1.8",
+    "prompt_toolkit>=3.0",
+    "cryptography>=42",
+    "secretstorage>=3.3",
+    "Pillow>=10",
+]
+
+[project.scripts]
+ym = "ytm.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,189 @@
+"""ym — command-line interface. No subcommand opens the interactive panel."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from . import __version__, settings
+from .ascii_art import ZOOMS, clean_word
+from .client import DaemonError, request
+from .protocol import fmt_time
+
+
+def format_status(st: dict) -> str:
+    state = st.get("state") or "idle"
+    title = st.get("title") or "Unknown title"
+    artist = st.get("artist") or ""
+    head = f"{title} — {artist}" if artist else title
+    if state == "idle":
+        return "Nothing playing."
+    icon = "▶" if state == "playing" else "⏸"
+    return f"{icon} {head}  {fmt_time(st.get('position'))}/{fmt_time(st.get('duration'))}"
+
+
+def _cmd_status(_args) -> int:
+    print(format_status(request("status")))
+    return 0
+
+
+def _cmd_toggle(_args) -> int:
+    print(format_status(request("toggle")))
+    return 0
+
+
+def _cmd_pause(_args) -> int:
+    print(format_status(request("pause")))
+    return 0
+
+
+def _cmd_play(args) -> int:
+    query = " ".join(args.query).strip()
+    if not query:  # `ym play` alone = resume
+        print(format_status(request("play")))
+        return 0
+    data = request("search", query=query, timeout=20)
+    results = data.get("results") or []
+    if not results:
+        print(f"no results for {query!r}", file=sys.stderr)
+        return 1
+    top = results[0]
+    st = request("play_video", video_id=top["video_id"], timeout=30)
+    print(format_status(st) if st.get("state") else f"▶ Playing: {top['title']}")
+    return 0
+
+
+def _cmd_next(_args) -> int:
+    print(format_status(request("next")))
+    return 0
+
+
+def _cmd_prev(_args) -> int:
+    print(format_status(request("prev")))
+    return 0
+
+
+def _cmd_search(args) -> int:
+    query = " ".join(args.query).strip()
+    data = request("search", query=query, timeout=20)
+    results = data.get("results") or []
+    if not results:
+        print(f"no results for {query!r}")
+        return 0
+    for i, r in enumerate(results, start=1):
+        line = f"{i:>2}. {r.get('title') or '?'}"
+        if r.get("artist"):
+            line += f" — {r['artist']}"
+        if r.get("duration"):
+            line += f"  [{r['duration']}]"
+        print(line)
+    return 0
+
+
+def _cmd_open(_args) -> int:
+    request("open")
+    print("browser brought to front")
+    return 0
+
+
+def _cmd_quit(_args) -> int:
+    try:
+        request("shutdown", autostart=False, timeout=5)
+    except DaemonError:
+        print("ymd is not running")
+        return 0
+    print("stopped")
+    return 0
+
+
+def _cmd_set(args) -> int:
+    cfg = settings.load()
+    if args.key is None:
+        print(f"text: {cfg['text']}")
+        print(f"art_size: {cfg['art_size']}")
+        return 0
+    if args.key == "text":
+        if not args.value:
+            print("usage: ym set text <word>", file=sys.stderr)
+            return 2
+        cfg["text"] = clean_word(args.value)
+    else:  # size
+        if args.value not in ZOOMS:
+            print(f"usage: ym set size <{'|'.join(ZOOMS)}>", file=sys.stderr)
+            return 2
+        cfg["art_size"] = args.value
+    cfg = settings.save(cfg)
+    print(f"text: {cfg['text']} · art_size: {cfg['art_size']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ym",
+        description="Control YouTube Music from your terminal. "
+        "Run with no arguments for the interactive panel.",
+    )
+    p.add_argument("--version", action="version", version=f"ym {__version__}")
+    sub = p.add_subparsers(dest="command")
+
+    sub.add_parser("status", help="show what's playing")
+    sub.add_parser("toggle", help="play/pause toggle")
+    pl = sub.add_parser("play", help="resume, or search & play a query")
+    pl.add_argument("query", nargs="*", help="search terms (omit to resume)")
+    sub.add_parser("pause", help="pause")
+    sub.add_parser("next", help="next track")
+    sub.add_parser("prev", help="previous track")
+    se = sub.add_parser("search", help="search songs (top 10)")
+    se.add_argument("query", nargs="+", help="search terms")
+    sub.add_parser("open", help="bring the browser window to the front")
+    st = sub.add_parser(
+        "set", help="show or change panel settings (persisted across sessions)"
+    )
+    st.add_argument("key", nargs="?", choices=("text", "size"), help="setting name")
+    st.add_argument("value", nargs="?", help="new value")
+    sub.add_parser("quit", help="stop the daemon and close the browser")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command is None:
+        if not sys.stdout.isatty() or not sys.stdin.isatty():
+            parser.print_help()
+            print(
+                "\nthe interactive panel needs a terminal — "
+                "use one-shot commands (ym status, ym pause, …) here",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        from .panel import run
+
+        run()
+        return
+
+    handlers = {
+        "status": _cmd_status,
+        "toggle": _cmd_toggle,
+        "play": _cmd_play,
+        "pause": _cmd_pause,
+        "next": _cmd_next,
+        "prev": _cmd_prev,
+        "search": _cmd_search,
+        "open": _cmd_open,
+        "set": _cmd_set,
+        "quit": _cmd_quit,
+    }
+    try:
+        code = handlers[args.command](args)
+    except DaemonError as e:
+        print(f"error: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except TimeoutError:
+        print("error: timed out talking to the daemon", file=sys.stderr)
+        raise SystemExit(1) from None
+    except OSError as e:
+        print(f"error: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+    raise SystemExit(code)
