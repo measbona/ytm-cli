@@ -6,7 +6,8 @@ copy the session cookies from the browser the user already uses.
 
 Cookie values are AES-128-CBC (v10/v11) with a key derived via PBKDF2-SHA1.
 The password is auto-detected per database: the classic "peanuts" default
-first, then any keyring "safe storage" secret.
+first, then the platform key store (Keychain on macOS, Secret Service on
+Linux).
 """
 
 from __future__ import annotations
@@ -14,8 +15,11 @@ from __future__ import annotations
 import glob
 import logging
 import os
-import pathlib
+import platform
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -23,14 +27,29 @@ log = logging.getLogger("ymd.cookies")
 
 CHROME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
 
+IS_MACOS = platform.system() == "Darwin"
+
 # First existing database wins — one source of truth (Brave is the daily driver).
 _DB_PATTERNS = [
+    # Linux (snap)
     "~/snap/brave/current/.config/BraveSoftware/Brave-Browser/*/Cookies",
-    "~/.config/BraveSoftware/Brave-Browser/*/Cookies",
     "~/snap/chromium/current/.config/chromium/*/Cookies",
+    # Linux (native)
+    "~/.config/BraveSoftware/Brave-Browser/*/Cookies",
     "~/.config/chromium/*/Cookies",
     "~/.config/google-chrome/*/Cookies",
+    # macOS
+    "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Cookies",
+    "~/Library/Application Support/Chromium/*/Cookies",
+    "~/Library/Application Support/Google/Chrome/*/Cookies",
 ]
+
+# macOS Keychain items holding each browser's "safe storage" passphrase.
+_KEYCHAIN_ITEMS = {
+    "Brave": ("Brave Safe Storage", "Brave"),
+    "Chrome": ("Chrome Safe Storage", "Chrome"),
+    "Chromium": ("Chromium Safe Storage", "Chromium"),
+}
 
 # Only cookies relevant to the YouTube Music session are imported.
 _SCOPE = "(host_key GLOB '*youtube.com' OR host_key GLOB '*google.com')"
@@ -45,8 +64,27 @@ def find_cookie_db() -> str | None:
     return None
 
 
-def _candidate_passwords() -> list[bytes]:
-    passwords: list[bytes] = [b"peanuts"]
+def _keychain_passwords() -> list[bytes]:
+    """macOS: read each browser's passphrase from the Keychain."""
+    out: list[bytes] = []
+    for service, account in _KEYCHAIN_ITEMS.values():
+        try:
+            res = subprocess.run(
+                ["security", "find-generic-password", "-w", "-s", service, "-a", account],
+                capture_output=True,
+                timeout=5,
+            )
+        except Exception as e:  # noqa: BLE001 — keychain is optional
+            log.debug("keychain lookup %s failed: %r", service, e)
+            continue
+        if res.returncode == 0 and res.stdout:
+            out.append(res.stdout.strip())
+    return out
+
+
+def _secret_service_passwords() -> list[bytes]:
+    """Linux: read 'safe storage' secrets from the Secret Service (DBus)."""
+    out: list[bytes] = []
     try:
         import secretstorage
 
@@ -57,9 +95,18 @@ def _candidate_passwords() -> list[bytes]:
         for item in collection.get_all_items():
             label = item.get_label().lower()
             if "safe storage" in label or "brave" in label:
-                passwords.append(item.get_secret())
+                out.append(item.get_secret())
     except Exception as e:  # noqa: BLE001 — keyring is optional
         log.debug("keyring unavailable: %r", e)
+    return out
+
+
+def _candidate_passwords() -> list[bytes]:
+    passwords: list[bytes] = [b"peanuts"]
+    if IS_MACOS:
+        passwords.extend(_keychain_passwords())
+    else:
+        passwords.extend(_secret_service_passwords())
     # de-dup, keep order
     seen: set[bytes] = set()
     out = []
@@ -74,7 +121,9 @@ def _derive(password: bytes) -> bytes:
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-    kdf = PBKDF2HMAC(algorithm=hashes.SHA1(), length=16, salt=b"saltysalt", iterations=1)
+    # Chrome/Brave on macOS use 1003 PBKDF2 rounds; Linux uses 1.
+    iterations = 1003 if IS_MACOS else 1
+    kdf = PBKDF2HMAC(algorithm=hashes.SHA1(), length=16, salt=b"saltysalt", iterations=iterations)
     return kdf.derive(password)
 
 
@@ -155,18 +204,46 @@ def _expires_ts(expires_utc) -> int | None:
     return int(ts)
 
 
+def _copy_db(db_path: str) -> tuple[str, str | None]:
+    """Copy the cookie DB (plus WAL/SHM) so a running browser can't lock us out.
+
+    Returns (path_to_read, tmpdir_to_clean_or_None).
+    """
+    tmpdir = tempfile.mkdtemp(prefix="ytm-cookies-")
+    dst = os.path.join(tmpdir, "Cookies")
+    try:
+        shutil.copy2(db_path, dst)
+        for suffix in ("-wal", "-shm", "-journal"):
+            side = db_path + suffix
+            if os.path.exists(side):
+                shutil.copy2(side, dst + suffix)
+    except OSError as e:  # noqa: BLE001 — fall back to reading in place
+        log.debug("cannot copy %s: %r", db_path, e)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return db_path, None
+    return dst, tmpdir
+
+
 def import_session_cookies() -> list[dict]:
     """Return Playwright-ready cookies for youtube.com/google.com, best effort."""
-    db_path = find_cookie_db()
-    if not db_path:
+    found = find_cookie_db()
+    if not found:
         log.info("no Brave/Chrome cookie database found")
         return []
+    db_path, tmpdir = _copy_db(found)
     try:
-        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.Error as e:
-        log.warning("cannot open %s: %r", db_path, e)
-        return []
+        try:
+            db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        except sqlite3.Error as e:
+            log.warning("cannot open %s: %r", db_path, e)
+            return []
+        return _read_cookies(db, found)
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
+
+def _read_cookies(db: sqlite3.Connection, source: str) -> list[dict]:
     with db:
         rows = db.execute(
             f"SELECT name, host_key, path, value, encrypted_value, is_secure,"
@@ -213,5 +290,5 @@ def import_session_cookies() -> list[dict]:
                 cookie["expires"] = ts
             out.append(cookie)
 
-    log.info("imported %d cookies from %s (%d skipped)", len(out), db_path, skipped)
+    log.info("imported %d cookies from %s (%d skipped)", len(out), source, skipped)
     return out

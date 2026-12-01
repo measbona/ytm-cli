@@ -9,7 +9,7 @@ dependencies = [
     "ytmusicapi>=1.8",
     "prompt_toolkit>=3.0",
     "cryptography>=42",
-    "secretstorage>=3.3",
+    "secretstorage>=3.3; sys_platform == 'linux'",
     "Pillow>=10",
 ]
 

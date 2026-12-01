@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="ytm-logo.png" width="220" alt="ytm logo">
+</p>
+
 # ytm — YouTube Music from your terminal
 
 *Your boss sees a terminal. You hear Daft Punk.*
@@ -170,15 +174,42 @@ ym panel / ym commands ── unix socket ──▶ ym daemon
 
 ## Install
 
+Ubuntu and macOS:
+
+```bash
+cd ytm-cli
+./install.sh
+```
+
+That creates `.venv`, installs the package, downloads Playwright's Chromium
+(and its system libraries on Linux, which needs `sudo`), and links `ym` into
+`~/.local/bin`. If `~/.local/bin` isn't on your `PATH`, the script prints the
+line to add to your shell rc.
+
+Manual install (what `install.sh` does):
+
 ```bash
 cd ytm-cli
 python3 -m venv .venv          # or: python3 -m venv --without-pip … + get-pip.py
 .venv/bin/pip install -e .
 .venv/bin/playwright install chromium
+# Linux only:
+.venv/bin/playwright install-deps chromium
 ```
 
 Add `.venv/bin` to your `PATH` (or symlink `ym` into `~/.local/bin`) so `ym`
 is available everywhere.
+
+### Uninstall
+
+```bash
+./uninstall.sh          # stops the daemon, removes ym + the package; keeps your data
+./uninstall.sh --purge  # also deletes ~/.config/ytm and ~/.cache/ytm
+```
+
+Your signed-in profile, settings and logs survive a plain uninstall, so
+reinstalling keeps you signed in. `~/.cache/ms-playwright` is left alone —
+it's shared with any other Playwright project.
 
 ## First run
 
@@ -192,6 +223,10 @@ imported from your Brave/Chrome profile — no login needed).
 ## Troubleshooting
 
 - **Logs**: `~/.cache/ytm/ymd.log`
+- **macOS Keychain prompt**: the first time a song plays, macOS may ask for
+  permission to read your browser's "Safe Storage" key — click *Allow* (or
+  *Always Allow*). If you deny it, cookie import is skipped; just sign in once
+  inside the Chromium window and the persistent profile keeps you signed in.
 - **Reset panel settings**: delete `~/.config/ytm/config.json` (back to `YTM` + `small`)
 - **"This browser or app may not be secure"**: Google blocks sign-ins from
   automated browsers — that's why `ym` never asks you to sign in; it imports
