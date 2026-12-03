@@ -75,12 +75,12 @@ esac
 say "installed"
 if "$bindir/ym" --help >/dev/null 2>&1; then
   echo "    next steps:"
-  echo "      ym status          # first run opens Chromium, signed in"
+  echo "      ym status          # first run stays headless (no window)"
   echo "      ym play daft punk"
 else
   echo "    run: $bindir/ym --help"
 fi
 if [ "$os" = "Darwin" ]; then
-  echo "    note: macOS may show a Keychain prompt the first time a song plays"
-  echo "          (allow it, or sign in once inside the Chromium window)"
+  echo "    note: 'ym login' may show a Keychain prompt while importing cookies"
+  echo "          (allow it, or sign in by hand in the window it opens)"
 fi

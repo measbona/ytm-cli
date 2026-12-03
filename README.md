@@ -51,13 +51,15 @@ A compact neon ticker — two lines of content inside a frame:
 ```
 ╭──────────────────────────────────────────────────────────────────────────────────────╮
 │ ▶ ♪  Get Lucky — Daft Punk · Random Access Memories                      2:43 / 6:10 │
-│ Space play/pause · n next · p prev · / search · q quit · a art · t text · s size     │
+│ Space play · n next · p prev · / search · q quit · a art · x piece · -/+ vol │
 ╰──────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
 Line 1 shows the state icon (`▶`/`⏸`/`○`/`⚠`), the track, and a
 right-aligned `elapsed / total` timestamp; `♪` appears while playing.
 Nothing loaded? It reads `○ Ready to play — press / to search`.
+(Hint row shown at 80 columns — on wider terminals it grows to include
+`m mute`, `t text` and `s size`.)
 
 ### Search
 
@@ -86,35 +88,61 @@ the query without returning to the ticker.
 | `n` / `p` | next / previous |
 | `/` | search → 10-result list → `↑`/`↓` (or `j`/`k`, `1`–`9`,`0`) → `Enter` plays, `Esc` back. Press `/` again **in the results** to refine the search |
 | `q` | close the panel (daemon + browser keep running) |
-| `a` | show/hide the extruded-spin ASCII view (status strip stays underneath) |
-| `t` | change the spinning word (saved) |
+| `a` | show/hide the ASCII art view (status strip stays underneath) |
+| `x` | cycle to the next art piece (saved) |
+| `t` | change the word — only for art that renders text (saved) |
 | `s` | cycle art size: small → medium → large (saved) |
+| `-` / `+` | volume down / up by 10 (saved) |
+| `m` | mute / unmute |
 | `Ctrl-C` | same as `q` — so is `Ctrl-D` |
 
 Status and timestamp refresh twice a second.
 
+Volume is remembered: the level **and** mute both re-apply on every track,
+ad and daemon restart (the player likes to reset itself to 100% and
+unmuted underneath us), and mute is its own switch — changing the level
+never unmutes you.
+
 ### Settings (persisted)
 
-Two things are configurable and **saved across sessions** — quit `ym`, come
-back, and your latest changes are still there (`~/.config/ytm/config.json`):
+Everything below is **saved across sessions** — quit `ym`, come back, and
+your latest changes are still there (`~/.config/ytm/config.json`):
 
 | Setting | Default | Change it |
 |---|---|---|
-| Art text | `YTM` | panel: press `t`, type a word (A–Z, 0–9, ≤12 chars), `Enter` · CLI: `ym set text MARTIN` |
+| Art text | `YTM` | panel: press `t`, type a word (A–Z, 0–9, ≤12 chars), `Enter` · CLI: `ym set text MARTIN` — only offered for art that renders text |
 | Art size | `small` (0.55×) | panel: press `s` to cycle small → medium → large · CLI: `ym set size large` |
+| Art piece | `extruded-spin` | panel: press `x` to cycle through all ten · CLI: `ym set art spiral-galaxy` |
+| Volume | `100%` | panel: `-` / `+` steps of 10, `m` mutes · CLI: `ym volume 70` (or `up` / `down` / `mute`) |
 
 ```bash
-ym set                 # show current settings
-ym set text MARTIN     # change the spinning word
-ym set size medium     # small | medium | large
+ym set                          # show current settings
+ym set text MARTIN              # change the word (extruded-spin / kinetic-word-slam)
+ym set size medium              # small | medium | large
+ym set art spiral-galaxy        # pick a piece (ym set art bogus lists the slugs)
 ```
 
 ### The ASCII view
 
-Press `a` and the ticker swaps for a 3D extruded word (default **YTM**,
-configurable — see Settings) swinging over a scrolling floor grid — ~10fps
-animation with the status line and key hints kept underneath. Press `a` again
-to return to the plain ticker.
+Press `a` and the ticker swaps for a full-panel ASCII animation — status
+line and key hints stay underneath; `a` again returns to the ticker.
+Press `x` to cycle to the next piece (it's remembered across sessions):
+
+| Piece (`ym set art …`) | What you get |
+|---|---|
+| `extruded-spin` *(default)* | the swinging 3D extruded word over a scrolling floor |
+| `kinetic-word-slam` | your word slammed out in chunky gradient blocks |
+| `orbiting-planets` | planets circling a star with ring highlights |
+| `tethered-astronaut` | an astronaut on a tether drifting past Earth |
+| `spiral-galaxy` | a rotating spiral with twinkling stars |
+| `earth-rotating` | a rotating globe with continents and city lights |
+| `orbital-gravity` | three suns chasing a figure-eight over gravity contours |
+| `heartbeat-rule` | an ECG trace sweeping across a rule, 72 bpm |
+| `pulse-line` | light pulses racing along a wire |
+| `bouncing-slime` | a green slime hopping around a dungeon floor |
+
+Only `extruded-spin` and `kinetic-word-slam` render your customizable word,
+so `t` (and its hint) only appears for those — the scene pieces ignore it.
 
 ```
 ╭──────────────────────────────────────────────────────────────────────────────────────╮
@@ -126,13 +154,15 @@ to return to the plain ticker.
 │   ·   ·   ·   · floor grid scrolling ·   ·   ·   ·   ·   ·                           │
 │                                                                                      │
 │ ○  Ready to play — press / to search                                                 │
-│ Space play/pause · n next · p prev · / search · q quit · a ticker · t text · s size  │
+│ Space play · n next · p prev · / search · q quit · a back · x piece · t text  │
 ╰──────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-Ported from [ASCII Magic's "Extruded Word Spin"](https://www.ascii-magic.com/ascii/extruded-word-spin)
-(MIT, by Kailash) — see `src/ytm/ascii_art.py`. It scales to fit smaller
-terminals automatically.
+All ten are ports of [ASCII Magic](https://www.ascii-magic.com) pieces
+(MIT, by Kailash) — see `src/ytm/arts.py` for the registry and
+`src/ytm/artkit.py` for the shared grid/noise/palette kit; they scale to
+fit smaller terminals automatically. The heavier pieces redraw at 5–6fps,
+the rest at the panel's ~10fps.
 
 ## One-shot commands
 
@@ -147,8 +177,13 @@ ym pause
 ym toggle
 ym next
 ym prev
+ym volume                      # show the level: volume: 70%
+ym volume 70                   # set it (0-100, saved — re-applied per track)
+ym volume up                   # +10 (also: down)
+ym volume mute                 # toggle mute (unmute too)
 ym search "daft punk"     # numbered top-10 list
-ym open                   # bring the browser window forward
+ym login                  # optional: sign in (opens a window, only if needed)
+ym open                   # show the browser window (close it to go back to background)
 ym quit                   # stop daemon + close browser
 ```
 
@@ -156,21 +191,21 @@ ym quit                   # stop daemon + close browser
 
 ```
 ym panel / ym commands ── unix socket ──▶ ym daemon
-                                           ├── Playwright Chromium (persistent profile)
-                                           ├── session imported from your real browser (Brave/Chrome)
+                                           ├── Playwright Chromium, headless (persistent profile)
                                            ├── transport via JS on the page's <video> element
                                            └── search via ytmusicapi (no auth needed)
 ```
 
-- The daemon (`ymd`) owns one Chromium window with a persistent profile at
-  `~/.config/ytm/profile`.
-- **No sign-in needed**: Google blocks sign-in from automation-driven browsers
-  ("This browser or app may not be secure"), so on every launch the daemon
-  copies your signed-in YouTube/Google session cookies from the browser you
-  already use (Brave → Chrome → Chromium, in that order). As long as you stay
-  signed in there, `ym` is signed in too.
-- The browser only opens when a command needs it; `search` works without it.
-- Closing the browser window stops nothing — the next command relaunches it.
+- The daemon (`ymd`) owns one Chromium instance with a persistent profile at
+  `~/.config/ytm/profile`, running **headless by default**: no window, no dock
+  icon, ever — during normal use.
+- **No sign-in needed**: playback, search and controls all work signed-out.
+  `ym login` is the only command that shows a window, and only when the
+  profile isn't already signed in — it optionally imports your session
+  cookies from Brave/Chrome, and otherwise just leaves the window open for
+  you to sign in by hand.
+- `ym open` shows the window on demand; closing it returns to headless on the
+  next command.
 
 ## Install
 
@@ -217,24 +252,25 @@ it's shared with any other Playwright project.
 ym status
 ```
 
-A Chromium window opens on music.youtube.com **already signed in** (session
-imported from your Brave/Chrome profile — no login needed).
+No window appears — playback starts in the background. Signed-out playback
+works out of the box; run `ym login` only if you want your library, or if a
+video needs sign-in (e.g. age-restricted).
 
 ## Troubleshooting
 
 - **Logs**: `~/.cache/ytm/ymd.log`
-- **macOS Keychain prompt**: the first time a song plays, macOS may ask for
-  permission to read your browser's "Safe Storage" key — click *Allow* (or
-  *Always Allow*). If you deny it, cookie import is skipped; just sign in once
-  inside the Chromium window and the persistent profile keeps you signed in.
+- **macOS Keychain prompt**: `ym login` may ask for permission to read your
+  browser's "Safe Storage" key during cookie import — click *Allow* (or
+  *Always Allow*). If you deny it, the import is skipped and you can just sign
+  in by hand in the window that `ym login` keeps open.
+- **"this video needs sign-in"**: some videos (age-restricted, certain
+  region locks) require a signed-in session — run `ym login`.
+- **"This browser or app may not be secure"**: Google blocks *interactive*
+  sign-ins from automated browsers. If hand sign-in fails, let `ym login`
+  import cookies from Brave/Chrome instead (that's the reliable path).
 - **Reset panel settings**: delete `~/.config/ytm/config.json` (back to `YTM` + `small`)
-- **"This browser or app may not be secure"**: Google blocks sign-ins from
-  automated browsers — that's why `ym` never asks you to sign in; it imports
-  the session from your real browser instead. If you sign *out* of YouTube in
-  Brave/Chrome, `ym` loses access too.
-- **"not signed in"**: your real browser has no Google session (or cookie
-  import failed — check the log for `session: added N/88 cookies`)
-- **Reset the session**: delete `~/.config/ytm/profile` (next launch re-imports)
+- **Reset the session**: delete `~/.config/ytm/profile` (sign in again with
+  `ym login`)
 - **Chromium fails to start**: run `playwright install-deps chromium` (needs root) —
   or point the daemon at a system Chrome if you have one
 - **Stale daemon**: `ym quit` then retry; the socket lives in `$XDG_RUNTIME_DIR/ytm/`

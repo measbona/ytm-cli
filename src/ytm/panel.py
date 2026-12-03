@@ -23,7 +23,7 @@ from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
-from . import ascii_art, art, settings
+from . import ascii_art, art, arts, settings
 from .client import DaemonError, request
 from .protocol import fmt_time
 from .search_ui import render_results
@@ -74,7 +74,7 @@ class PanelState:
         self.results: list[dict] = []
         self.sel = 0
         self.loading = False
-        self.art_view = False  # extruded-spin ASCII view (toggled with `a`)
+        self.art_view = False  # ASCII animation view (toggled with `a`)
 
 
 def _friendly(e: Exception) -> str:
@@ -92,7 +92,7 @@ class Panel:
         self._search_return_to = "panel"  # view to restore when input is cancelled
         self._input_kind = "search"       # "search" | "text" (shared input line)
         self._fetching = False
-        self.settings = settings.load()   # {"text", "art_size"} — persisted
+        self.settings = settings.load()   # {"text", "art_size", "art"} — persisted
         self.kb = KeyBindings()
 
         # multiline=False is essential: with the default (True), Enter inserts
@@ -153,17 +153,43 @@ class Panel:
 
         @kb.add("t", filter=mode("panel"))
         def _(event):
+            if not arts.supports_text(str(self.settings.get("art") or "")):
+                st.notice = "this art has no text"
+                self._invalidate()
+                return
             self._enter_input("text")
+
+        @kb.add("x", filter=mode("panel"))
+        def _(event):
+            cur = str(self.settings.get("art") or arts.DEFAULT_ART)
+            idx = arts.SLUGS.index(cur) if cur in arts.SLUGS else 0
+            nxt = arts.SLUGS[(idx + 1) % len(arts.SLUGS)]
+            self.settings = settings.update(art=nxt)
+            st.notice = f"art: {arts.get_art(nxt).name}"
+            self._invalidate()
 
         @kb.add("s", filter=mode("panel"))
         def _(event):
             sizes = ("small", "medium", "large")
             cur = self.settings.get("art_size", "small")
             nxt = sizes[(sizes.index(cur) + 1) % len(sizes)] if cur in sizes else "small"
-            self.settings["art_size"] = nxt
-            settings.save(self.settings)
+            self.settings = settings.update(art_size=nxt)
             st.notice = f"art size: {nxt}"
             self._invalidate()
+
+        # volume: - / + step by 10, m toggles mute
+        @kb.add("-", filter=mode("panel"))
+        def _(event):
+            self._spawn(self._volume(delta=-10))
+
+        @kb.add("+", filter=mode("panel"))
+        @kb.add("=", filter=mode("panel"))
+        def _(event):
+            self._spawn(self._volume(delta=10))
+
+        @kb.add("m", filter=mode("panel"))
+        def _(event):
+            self._spawn(self._volume(mute=True))
 
         @kb.add("q", filter=mode("panel"))
         def _(event):
@@ -175,7 +201,11 @@ class Panel:
             self._invalidate()
 
         # search prompt
-        @kb.add("escape", filter=has_focus(self.search_buffer))
+        # `eager`: a lone Escape must fire NOW.  Without it the processor
+        # waits (timeoutlen) for a possible second key — and prompt_toolkit's
+        # default emacs bindings claim combos like ESC a (backward-sentence),
+        # which would swallow the Escape and strand us in the input line.
+        @kb.add("escape", filter=has_focus(self.search_buffer), eager=True)
         def _(event):
             st.mode = self._search_return_to
             st.notice = None
@@ -197,7 +227,7 @@ class Panel:
         def _(event):
             self._spawn(self._play_selected())
 
-        @kb.add("escape", filter=mode("results"))
+        @kb.add("escape", filter=mode("results"), eager=True)
         def _(event):
             st.mode = "panel"
             st.notice = None
@@ -278,7 +308,10 @@ class Panel:
             return [("class:dim", " ⏳  Loading…")]
         if state == "idle" or (not s.get("title") and not s.get("position")):
             # idle, or an empty player (nothing actually loaded)
-            return [("class:dim", " ○  Ready to play — press / to search")]
+            row = [("class:dim", " ○  Ready to play — press / to search")]
+            if s.get("loggedIn") is False:
+                row.append(("class:dim", " · signed out — ym login"))
+            return row
 
         icon = "▶" if state == "playing" else "⏸"
         icon_cls = "state" if state == "playing" else "statepaused"
@@ -291,58 +324,105 @@ class Panel:
         if s.get("album"):
             head += f" · {s['album']}"
         left.append(("class:track", head))
+        if s.get("loggedIn") is False:
+            left.append(("class:dim", " · signed out — ym login"))
         time_str = f" {fmt_time(s.get('position'))} / {fmt_time(s.get('duration'))} "
         # Truncate/pad the left side so the timestamp stays right-aligned.
         left_width = max(0, inner - len(time_str))
         return self._fit(left, left_width) + [("class:time", time_str)]
 
-    @staticmethod
-    def _hint_row(view: str = "panel") -> list[tuple[str, str]]:
-        """Line 2: key hints — `a` flips between the ticker and the art view."""
-        second = "ticker" if view == "art" else "art"
-        return [
-            ("class:key", " Space"),
-            ("class:hint", " play/pause · "),
-            ("class:key", "n"),
-            ("class:hint", " next · "),
-            ("class:key", "p"),
-            ("class:hint", " prev · "),
-            ("class:key", "/"),
-            ("class:hint", " search · "),
-            ("class:key", "q"),
-            ("class:hint", " quit · "),
-            ("class:key", "a"),
-            ("class:hint", f" {second} · "),
-            ("class:key", "t"),
-            ("class:hint", " text · "),
-            ("class:key", "s"),
-            ("class:hint", " size"),
+    def _hint_row(self, view: str = "panel", inner: int = 78) -> list[tuple[str, str]]:
+        """Line 2: key hints — `a` flips views, `x` cycles the art piece,
+        `-`/`+` step the volume and `m` mutes.
+
+        The `t` (text) hint only appears for art that renders a customizable
+        word; the scene pieces ignore it, so we don't advertise it.  On
+        narrow terminals the least useful parts are shed until the row fits:
+        size, the long play label, mute — then per view (the ticker keeps
+        search + volume, the art view keeps the piece + text hints), with
+        play/next/prev/quit never shed.
+        """
+        second = "back" if view == "art" else "art"
+        hints: list[tuple[str, str]] = [
+            ("Space", "play/pause"), ("n", "next"), ("p", "prev"),
+            ("/", "search"), ("q", "quit"), ("a", second), ("x", "piece"),
+            ("-/+", "vol"), ("m", "mute"),
         ]
+        if arts.supports_text(str(self.settings.get("art") or "")):
+            hints.append(("t", "text"))
+        hints.append(("s", "size"))
+
+        def flatten() -> list[tuple[str, str]]:
+            out: list[tuple[str, str]] = []
+            for i, (k, h) in enumerate(hints):
+                out.append(("class:key", (" " if i == 0 else "") + k))
+                out.append(("class:hint", " " + h + (" · " if i < len(hints) - 1 else "")))
+            return out
+
+        def total(row: list[tuple[str, str]]) -> int:
+            return sum(len(t) for _s, t in row)
+
+        def drop(label: str) -> bool:
+            for i, (_k, h) in enumerate(hints):
+                if h == label:
+                    hints.pop(i)
+                    return True
+            return False
+
+        row = flatten()
+        # Shed least-useful-first until the row fits.  Each view keeps its
+        # own extras: the ticker keeps `search` + `vol`, the art view keeps
+        # `piece` + `text` (they only make sense while the art is on screen).
+        if view == "art":
+            shed = ("size", "shorten", "mute", "vol", "search")
+        else:
+            shed = ("size", "shorten", "mute", "text", "piece")
+        step = 0
+        while total(row) > inner and step < len(shed):
+            if shed[step] == "shorten":
+                hints[0] = ("Space", "play")
+            else:
+                drop(shed[step])
+            step += 1
+            row = flatten()
+        while total(row) > inner:
+            # Never shed the core keys (play/next/prev/quit) — on a tiny
+            # terminal an overlong row beats a panel you can't escape.
+            core = {"play", "play/pause", "next", "prev", "quit"}
+            for i in range(len(hints) - 1, -1, -1):
+                if hints[i][1] not in core:
+                    hints.pop(i)
+                    break
+            else:
+                break
+            row = flatten()
+        return row
 
     def _panel_rows(self, inner: int) -> list[list[tuple[str, str]]]:
         """Compact ticker: status line + key hints."""
         rows: list[list[tuple[str, str]]] = [
             self._status_line(inner),
-            self._hint_row("panel"),
+            self._hint_row("panel", inner),
         ]
         if self.state.notice:
             rows.append([("class:notice", f" · {self.state.notice}")])
         return rows
 
     def _art_view_rows(self, cols: int, term_rows: int) -> list[list[tuple[str, str]]]:
-        """Extruded-spin animation + the ticker strip underneath."""
+        """The selected ASCII animation + the ticker strip underneath."""
         inner = cols - 2
         # Budget: frame(2) + status + hints + one blank line.
         art_rows = max(6, term_rows - 5)
         word = str(self.settings.get("text") or ascii_art.DEFAULT_WORD)
         zoom = ascii_art.ZOOMS.get(str(self.settings.get("art_size")), 0.55)
-        frame = ascii_art.render(
-            time.monotonic(), inner, art_rows, word=word, zoom=zoom
+        slug = str(self.settings.get("art") or arts.DEFAULT_ART)
+        frame = arts.render_art(
+            slug, time.monotonic(), inner, art_rows, word=word, zoom=zoom
         )
         rows: list[list[tuple[str, str]]] = [list(r) for r in frame]
         rows.append([("", "")])
         rows.append(self._status_line(inner))
-        rows.append(self._hint_row("art"))
+        rows.append(self._hint_row("art", inner))
         if self.state.notice:
             rows.append([("class:notice", f" · {self.state.notice}")])
         return rows
@@ -450,8 +530,9 @@ class Panel:
             st.mode = self._search_return_to
             self.app.layout.focus(self.main_control)
             if typed:
-                self.settings["text"] = ascii_art.clean_word(typed)
-                settings.save(self.settings)
+                self.settings = settings.update(
+                    text=ascii_art.clean_word(typed)
+                )
                 st.notice = f"art text: {self.settings['text']}"
             self._invalidate()
             return True
@@ -507,6 +588,27 @@ class Panel:
             st.notice = None
         except (DaemonError, OSError) as e:
             st.notice = _friendly(e)
+        self._invalidate()
+
+    async def _volume(self, delta: int = 0, mute: bool = False) -> None:
+        """Step the level by `delta`, or toggle mute; shows the result."""
+        st = self.state
+        try:
+            if mute:
+                data = await asyncio.to_thread(
+                    request, "volume", mute=True, timeout=10
+                )
+            else:
+                data = await asyncio.to_thread(
+                    request, "volume", delta=delta, timeout=10
+                )
+        except (DaemonError, OSError) as e:
+            st.notice = _friendly(e)
+        else:
+            note = f"volume {data.get('volume', '?')}%"
+            if data.get("muted"):
+                note += " (muted)"
+            st.notice = note
         self._invalidate()
 
     async def _play_selected(self, index: int | None = None) -> None:

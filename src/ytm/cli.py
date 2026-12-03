@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
-from . import __version__, settings
+from . import __version__, arts, settings
 from .ascii_art import ZOOMS, clean_word
 from .client import DaemonError, request
 from .protocol import fmt_time
@@ -82,7 +83,64 @@ def _cmd_search(args) -> int:
 
 def _cmd_open(_args) -> int:
     request("open")
-    print("browser brought to front")
+    print("browser window shown — close it to return to background mode")
+    return 0
+
+
+def _cmd_login(_args) -> int:
+    """Open the browser window and wait until the session is signed in.
+
+    If the profile is already signed in this returns immediately without
+    showing a window at all.
+    """
+    data = request("login", timeout=60)
+    if data.get("loggedIn"):
+        print("already signed in ✓")
+        return 0
+    print("browser window opened — sign in there (waiting up to 3 minutes)…")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        time.sleep(1.5)
+        try:
+            st = request("login_status", timeout=15)
+        except (DaemonError, TimeoutError, OSError):
+            continue  # transient (page navigating, …) — keep polling
+        if st.get("loggedIn"):
+            print("signed in ✓ — you can close the window")
+            return 0
+        if st.get("window_closed"):
+            print("the window was closed before sign-in finished")
+            return 1
+    print("timed out — finish signing in in the window, then run ym login again")
+    return 1
+
+
+def _cmd_volume(args) -> int:
+    """Show, set, step or mute the playback level (0..100, persisted)."""
+    val = (args.value or "").strip().lower()
+    if not val:
+        data = request("volume", timeout=10)
+    elif val in ("up", "+"):
+        data = request("volume", delta=10, timeout=10)
+    elif val in ("down", "-"):
+        data = request("volume", delta=-10, timeout=10)
+    elif val in ("mute", "unmute"):
+        data = request("volume", **{val: True}, timeout=10)
+    else:
+        try:
+            n = int(val)
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 100:
+            print("usage: ym volume [0-100 | up | down | mute]", file=sys.stderr)
+            return 2
+        data = request("volume", value=n, timeout=10)
+    out = f"volume: {data.get('volume', '?')}%"
+    if data.get("muted"):
+        out += " (muted)"
+    if data.get("loaded") is False:
+        out += " — will apply when something plays"
+    print(out)
     return 0
 
 
@@ -101,19 +159,25 @@ def _cmd_set(args) -> int:
     if args.key is None:
         print(f"text: {cfg['text']}")
         print(f"art_size: {cfg['art_size']}")
+        print(f"art: {cfg['art']}")
         return 0
     if args.key == "text":
         if not args.value:
             print("usage: ym set text <word>", file=sys.stderr)
             return 2
         cfg["text"] = clean_word(args.value)
+    elif args.key == "art":
+        if args.value not in arts.SLUGS:
+            print(f"usage: ym set art <{'|'.join(arts.SLUGS)}>", file=sys.stderr)
+            return 2
+        cfg["art"] = args.value
     else:  # size
         if args.value not in ZOOMS:
             print(f"usage: ym set size <{'|'.join(ZOOMS)}>", file=sys.stderr)
             return 2
         cfg["art_size"] = args.value
     cfg = settings.save(cfg)
-    print(f"text: {cfg['text']} · art_size: {cfg['art_size']}")
+    print(f"text: {cfg['text']} · art_size: {cfg['art_size']} · art: {cfg['art']}")
     return 0
 
 
@@ -133,13 +197,24 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pause", help="pause")
     sub.add_parser("next", help="next track")
     sub.add_parser("prev", help="previous track")
+    vol = sub.add_parser(
+        "volume",
+        help="show or change volume: 0-100, up, down, mute (saved)",
+    )
+    vol.add_argument("value", nargs="?", help="0-100 | up | down | mute")
     se = sub.add_parser("search", help="search songs (top 10)")
     se.add_argument("query", nargs="+", help="search terms")
-    sub.add_parser("open", help="bring the browser window to the front")
+    sub.add_parser("open", help="show the browser window (close it to go back to background)")
+    sub.add_parser(
+        "login",
+        help="open the browser to sign in (optional — playback works without it)",
+    )
     st = sub.add_parser(
         "set", help="show or change panel settings (persisted across sessions)"
     )
-    st.add_argument("key", nargs="?", choices=("text", "size"), help="setting name")
+    st.add_argument(
+        "key", nargs="?", choices=("text", "size", "art"), help="setting name"
+    )
     st.add_argument("value", nargs="?", help="new value")
     sub.add_parser("quit", help="stop the daemon and close the browser")
     return p
@@ -170,8 +245,10 @@ def main(argv: list[str] | None = None) -> None:
         "pause": _cmd_pause,
         "next": _cmd_next,
         "prev": _cmd_prev,
+        "volume": _cmd_volume,
         "search": _cmd_search,
         "open": _cmd_open,
+        "login": _cmd_login,
         "set": _cmd_set,
         "quit": _cmd_quit,
     }
