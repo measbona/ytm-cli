@@ -246,6 +246,43 @@ Your signed-in profile, settings and logs survive a plain uninstall, so
 reinstalling keeps you signed in. `~/.cache/ms-playwright` is left alone —
 it's shared with any other Playwright project.
 
+## Updating
+
+If the daemon finds newer commits on `origin/main`, it says so: the panel
+shows a yellow `update available (N commits) — run ./update.sh` row (in both
+the ticker and the art view) and `ym status` prints the same line. The check
+runs at daemon start and every 6 hours after; git installs only — a zip
+install has no checkout to compare, so it never shows the label.
+
+To update:
+
+```bash
+cd ytm-cli
+./update.sh
+```
+
+which is the three steps that matter, in order:
+
+```bash
+git pull              # the code lives in this checkout (editable install)
+./install.sh          # re-links ym, refreshes dependencies
+ym quit               # the daemon runs the old code until it restarts
+```
+
+- `git pull` alone nearly works — the install is editable, so new code
+  loads on the next daemon restart anyway.
+- `ym quit` is the step people forget: the daemon is a long-running process
+  still serving the old code. Any later `ym` command restarts it, so even
+  skipping this only delays the update.
+- `update.sh` refuses to run over local changes (commit or stash first) and
+  stops if you're not in a git checkout — zip installs: replace the folder
+  and re-run `./install.sh`.
+- Your settings and sign-in (`~/.config/ytm`, `~/.cache/ytm`) survive every
+  update — no re-login.
+
+After `update.sh` finishes, the next `ym` command starts the fresh daemon,
+which re-checks at startup and clears the label.
+
 ## First run
 
 ```bash

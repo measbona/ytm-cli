@@ -24,7 +24,12 @@ def format_status(st: dict) -> str:
 
 
 def _cmd_status(_args) -> int:
-    print(format_status(request("status")))
+    data = request("status")
+    print(format_status(data))
+    behind = data.get("update")
+    if isinstance(behind, int) and behind > 0:
+        n = f"{behind} commit" + ("" if behind == 1 else "s")
+        print(f"update available ({n}) — run ./update.sh")
     return 0
 
 

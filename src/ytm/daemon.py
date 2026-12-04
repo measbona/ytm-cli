@@ -17,7 +17,7 @@ import re
 import signal
 import sys
 
-from . import settings
+from . import settings, update
 from .player import (
     CONTROL_JS,
     DAEMON_INIT_JS,
@@ -69,6 +69,8 @@ class Daemon:
         self._visible = False  # current context was launched with a window
         self._awaiting_login = False  # a visible login window is open, waiting for the user
         self._vol_hooked = False  # current document has the volume listener
+        self.update_behind: int | None = None  # commits behind origin/main
+        self._update_task: asyncio.Task | None = None
 
     # ---------- browser lifecycle ----------
 
@@ -349,6 +351,7 @@ class Daemon:
         state = await self.page.evaluate(STATE_JS)
 
         if cmd == "status":
+            state["update"] = self.update_behind
             return _ok(state)
 
         if state.get("state") == "idle":
@@ -519,12 +522,35 @@ class Daemon:
 
     # ---------- lifecycle ----------
 
+    async def _update_loop(self) -> None:
+        """Re-check how far behind origin/main we are, then every 6 hours.
+
+        Feeds the `update` field of `status`: the panel renders a label and
+        `ym status` a line when it's > 0.  Runs in a thread — a slow or
+        blocked fetch never stalls the command loop — and every failure
+        just means "unknown" (no label).
+        """
+        while True:
+            try:
+                behind = await asyncio.to_thread(update.check_behind)
+            except Exception:  # noqa: BLE001 — the checker must never die
+                behind = None
+            if behind != self.update_behind:
+                log.info(
+                    "update check: %s",
+                    "unknown" if behind is None else f"{behind} behind origin/main",
+                )
+            self.update_behind = behind
+            await asyncio.sleep(update.CHECK_INTERVAL)
+
     async def _shutdown_soon(self) -> None:
         await asyncio.sleep(0.3)  # let the reply flush first
         await self.shutdown()
 
     async def shutdown(self) -> None:
         log.info("shutting down")
+        if self._update_task is not None:
+            self._update_task.cancel()
         try:
             if self._ctx_alive and self.context is not None:
                 await self.context.close()
@@ -569,6 +595,7 @@ async def amain() -> None:
         pass
 
     daemon = Daemon()
+    daemon._update_task = asyncio.create_task(daemon._update_loop())
     server = await asyncio.start_unix_server(daemon.handle, path=sock, backlog=8)
     daemon.server = server
     try:

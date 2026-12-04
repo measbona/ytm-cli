@@ -398,12 +398,29 @@ class Panel:
             row = flatten()
         return row
 
+    def _update_row(self) -> list[tuple[str, str]] | None:
+        """Persistent 'update available' row, from the daemon's git check.
+
+        Separate from `state.notice` (transient keypress feedback) so it
+        stays visible until the update is applied — the daemon re-checks
+        after `update.sh` restarts it and the row disappears on its own.
+        """
+        s = self.state.status or {}
+        behind = s.get("update")
+        if not isinstance(behind, int) or behind <= 0:
+            return None
+        n = f"{behind} commit" + ("" if behind == 1 else "s")
+        return [("class:notice", f" · update available ({n}) — run ./update.sh")]
+
     def _panel_rows(self, inner: int) -> list[list[tuple[str, str]]]:
         """Compact ticker: status line + key hints."""
         rows: list[list[tuple[str, str]]] = [
             self._status_line(inner),
             self._hint_row("panel", inner),
         ]
+        update = self._update_row()
+        if update:
+            rows.append(update)
         if self.state.notice:
             rows.append([("class:notice", f" · {self.state.notice}")])
         return rows
@@ -411,8 +428,11 @@ class Panel:
     def _art_view_rows(self, cols: int, term_rows: int) -> list[list[tuple[str, str]]]:
         """The selected ASCII animation + the ticker strip underneath."""
         inner = cols - 2
-        # Budget: frame(2) + status + hints + one blank line.
-        art_rows = max(6, term_rows - 5)
+        # Budget: frame(2) + status + hints + one blank line, plus whatever
+        # extra rows (update label, notice) may appear under the strip.
+        update = self._update_row()
+        extra = (1 if update else 0) + (1 if self.state.notice else 0)
+        art_rows = max(6, term_rows - 5 - extra)
         word = str(self.settings.get("text") or ascii_art.DEFAULT_WORD)
         zoom = ascii_art.ZOOMS.get(str(self.settings.get("art_size")), 0.55)
         slug = str(self.settings.get("art") or arts.DEFAULT_ART)
@@ -423,6 +443,8 @@ class Panel:
         rows.append([("", "")])
         rows.append(self._status_line(inner))
         rows.append(self._hint_row("art", inner))
+        if update:
+            rows.append(update)
         if self.state.notice:
             rows.append([("class:notice", f" · {self.state.notice}")])
         return rows
