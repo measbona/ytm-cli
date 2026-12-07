@@ -16,11 +16,13 @@ import os
 import re
 import signal
 import sys
+import time
 
-from . import settings, update
+from . import auto, settings, update
 from .player import (
     CONTROL_JS,
     DAEMON_INIT_JS,
+    FADE_JS,
     NEXT_JS,
     PREV_JS,
     STATE_JS,
@@ -31,6 +33,14 @@ from .search import search_songs
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 HOME_URL = "https://music.youtube.com"
+
+# Auto mode: fade the last seconds of a track out and the next one in.
+FADE_SECS = 2
+FADE_MS = FADE_SECS * 1000
+AUTO_TICK = 0.5  # seconds between auto-mode state checks
+AUTO_CACHE = 2.0  # seconds between state-file re-reads
+AUTO_BACKOFF = 5.0  # seconds to wait after a failed auto-advance
+AUTO_MAX_FAILS = 3  # consecutive failures before auto mode gives up
 
 
 def _default_ua() -> str:
@@ -71,6 +81,16 @@ class Daemon:
         self._vol_hooked = False  # current document has the volume listener
         self.update_behind: int | None = None  # commits behind origin/main
         self._update_task: asyncio.Task | None = None
+        # Auto mode (rule-based next-track selection)
+        self._auto_task: asyncio.Task | None = None
+        self._auto_state: dict = {"enabled": False}
+        self._auto_cache_at: float = 0.0
+        self._auto_transition: str = "volume"
+        self._auto_current: str | None = None  # video_id we're watching
+        self._auto_fading = False  # a fade-out is in flight
+        self._auto_near_end = False  # our track is in its final seconds
+        self._auto_fails = 0  # consecutive failed advances
+        self._auto_backoff_until: float = 0.0
 
     # ---------- browser lifecycle ----------
 
@@ -276,68 +296,16 @@ class Daemon:
             vid = str(req.get("video_id") or "")
             if not VIDEO_ID_RE.match(vid):
                 return _err("bad_request", f"invalid video id {vid!r}")
-            await self.page.goto(
-                f"{HOME_URL}/watch?v={vid}", wait_until="domcontentloaded", timeout=30000
-            )
-            started = True
-            try:
-                await self.page.wait_for_function(
-                    "() => !!document.querySelector('video')", timeout=8000
-                )
-                await self.page.evaluate(
-                    "() => { const v = document.querySelector('video');"
-                    " if (v && v.paused) { const p = v.play();"
-                    " if (p && p.catch) p.catch(() => {}); } }"
-                )
-                # A fresh context starts at 100% — re-apply the saved level
-                # (mute state is left alone: a muted session stays muted).
-                try:
-                    vol = int(settings.load().get("volume", 100))
-                    await self.page.evaluate(
-                        VOLUME_JS, {"action": "apply", "value": vol}
-                    )
-                except Exception:  # noqa: BLE001 — volume is best effort
-                    pass
-            except Exception:  # noqa: BLE001 — no player appeared (sign-in wall?)
-                started = False
-            # Give the player bar a moment to show the title (ads/consent
-            # pages can leave it empty) — but never fail over this.
-            try:
-                await self.page.wait_for_function(
-                    "() => { const t = document.querySelector("
-                    "'ytmusic-player-bar #title, ytmusic-player-bar .title');"
-                    " return !!(t && t.textContent.trim()); }",
-                    timeout=5000,
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            await asyncio.sleep(0.3)
-            state = await self.page.evaluate(STATE_JS)
-            if not started or state.get("state") == "idle":
-                # No player on a watch page: age-restricted videos are walled
-                # for signed-out sessions; anything else just failed to start.
-                if not state.get("loggedIn"):
-                    return _err(
-                        "sign_in_required",
-                        "this video needs sign-in — run `ym login` and try again",
-                    )
-                return _err("playback_failed", "the video did not start playing")
-            video_err = await self.page.evaluate(
-                "() => { const v = document.querySelector('video');"
-                " return v && v.error ? v.error.code : 0; }"
-            )
-            if video_err:
-                if not state.get("loggedIn"):
-                    return _err(
-                        "sign_in_required",
-                        "this video needs sign-in — run `ym login` and try again",
-                    )
-                return _err("playback_failed", f"video error {video_err}")
-            return _ok(state)
+            return await self._play_video(vid)
 
         if cmd == "open":
             await self.page.bring_to_front()
             return _ok()
+
+        # Auto mode: state file + optional start-kick; needs no page state
+        # (but the browser is up by now, so `ym auto on` starts playing).
+        if cmd == "auto":
+            return await self._cmd_auto(req)
 
         if "music.youtube.com" not in (self.page.url or ""):
             return _err("not_on_music", "the browser is not on YouTube Music")
@@ -352,6 +320,7 @@ class Daemon:
 
         if cmd == "status":
             state["update"] = self.update_behind
+            state["auto"] = bool(self._auto_state.get("enabled"))
             return _ok(state)
 
         if state.get("state") == "idle":
@@ -457,6 +426,319 @@ class Daemon:
         return _ok({"volume": vol, "muted": muted, "has_player": has,
                     "loaded": loaded})
 
+    # ---------- playback ----------
+
+    async def _play_video(self, vid: str, *, fade: bool = False) -> dict:
+        """Navigate to a watch page and start it (shared by play/auto).
+
+        `fade=True` (auto mode's volume transition) starts from silence and
+        ramps up to the remembered level instead of hard-applying it.
+        """
+        await self.page.goto(
+            f"{HOME_URL}/watch?v={vid}", wait_until="domcontentloaded", timeout=30000
+        )
+        started = True
+        try:
+            await self.page.wait_for_function(
+                "() => !!document.querySelector('video')", timeout=8000
+            )
+            await self.page.evaluate(
+                "() => { const v = document.querySelector('video');"
+                " if (v && v.paused) { const p = v.play();"
+                " if (p && p.catch) p.catch(() => {}); } }"
+            )
+            # A fresh context starts at 100% — re-apply the saved level
+            # (mute state is left alone: a muted session stays muted).
+            # Auto mode's fade-in starts from silence instead.
+            try:
+                if fade:
+                    await self.page.evaluate(
+                        FADE_JS, {"action": "in", "ms": FADE_MS}
+                    )
+                else:
+                    vol = int(settings.load().get("volume", 100))
+                    await self.page.evaluate(
+                        VOLUME_JS, {"action": "apply", "value": vol}
+                    )
+            except Exception:  # noqa: BLE001 — volume is best effort
+                pass
+        except Exception:  # noqa: BLE001 — no player appeared (sign-in wall?)
+            started = False
+        # Give the player bar a moment to show the title (ads/consent
+        # pages can leave it empty) — but never fail over this.
+        try:
+            await self.page.wait_for_function(
+                "() => { const t = document.querySelector("
+                "'ytmusic-player-bar #title, ytmusic-player-bar .title');"
+                " return !!(t && t.textContent.trim()); }",
+                timeout=5000,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(0.3)
+        state = await self.page.evaluate(STATE_JS)
+        if not started or state.get("state") == "idle":
+            # No player on a watch page: age-restricted videos are walled
+            # for signed-out sessions; anything else just failed to start.
+            if not state.get("loggedIn"):
+                return _err(
+                    "sign_in_required",
+                    "this video needs sign-in — run `ym login` and try again",
+                )
+            return _err("playback_failed", "the video did not start playing")
+        video_err = await self.page.evaluate(
+            "() => { const v = document.querySelector('video');"
+            " return v && v.error ? v.error.code : 0; }"
+        )
+        if video_err:
+            if not state.get("loggedIn"):
+                return _err(
+                    "sign_in_required",
+                    "this video needs sign-in — run `ym login` and try again",
+                )
+            return _err("playback_failed", f"video error {video_err}")
+        return _ok(state)
+
+    # ---------- auto mode ----------
+
+    def _refresh_auto_cache(self) -> None:
+        """Re-read auto.json + the transition setting into the tick cache."""
+        self._auto_state = auto.load()
+        self._auto_transition = settings.load().get("transition", "volume")
+        self._auto_cache_at = time.monotonic()
+
+    async def _cmd_auto(self, req: dict) -> dict:
+        """`ym auto …` / panel `g`: show, enable, add a pool, or clear.
+
+        Runs under the command lock (held by dispatch), so state changes
+        serialize with manual playback commands.
+        """
+        action = str(req.get("action") or "status")
+        if action not in ("status", "on", "off", "toggle", "add", "clear"):
+            return _err("bad_request", f"unknown auto action {action!r}")
+
+        if action == "add":
+            query = str(req.get("query") or "").strip()
+            if not query:
+                return _err("bad_request", "empty query — ym auto add <query>")
+            items = await asyncio.to_thread(search_songs, query, auto.POOL_LIMIT)
+            if not items:
+                return _err("no_results", f"no songs found for {query!r}")
+
+        state = auto.load()  # fresh read — commands are serialized anyway
+        if action == "add":
+            total = auto.add_pool(state, query, items)
+            log.info("auto: pool %r added (%d items total)", query, total)
+        elif action == "clear":
+            auto.clear(state)
+            log.info("auto: pools and history cleared")
+        elif action in ("on", "off", "toggle"):
+            state["enabled"] = (
+                action == "on" if action in ("on", "off")
+                else not state.get("enabled")
+            )
+            if not state["enabled"]:
+                if self._auto_fading:
+                    await self._fade("restore")
+                    self._auto_fading = False
+                # Drop the boundary signal too — a stale "near end" must
+                # not make the next enable override a manual play.
+                self._auto_near_end = False
+            log.info("auto: %s", "enabled" if state["enabled"] else "disabled")
+        auto.save(state)
+        self._refresh_auto_cache()
+        return _ok(auto.summary(state))
+
+    async def _fade(self, action: str) -> None:
+        """Run a page-side volume ramp ('out' | 'in' | 'restore'), best effort."""
+        page = self.page
+        if page is None or page.is_closed():
+            return
+        try:
+            await page.evaluate(FADE_JS, {"action": action, "ms": FADE_MS})
+        except Exception:  # noqa: BLE001 — mid-navigation; the next step fixes it
+            pass
+
+    async def _auto_loop(self) -> None:
+        """Watch playback and advance by the saved rules — no AI involved."""
+        while True:
+            await asyncio.sleep(AUTO_TICK)
+            try:
+                await self._auto_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — the loop must never die
+                log.exception("auto tick failed")
+
+    async def _auto_tick(self) -> None:
+        now = time.monotonic()
+        if now - self._auto_cache_at >= AUTO_CACHE:
+            self._refresh_auto_cache()
+        state = self._auto_state
+        if not state.get("enabled"):
+            return
+        page = self.page
+        if page is None or page.is_closed():
+            return
+        try:
+            st = await page.evaluate(STATE_JS)
+        except Exception:  # noqa: BLE001 — page mid-navigation
+            return
+        if not isinstance(st, dict):
+            return
+
+        vid = st.get("videoId")
+        pos = int(st.get("position") or 0)
+        dur = int(st.get("duration") or 0)
+        playing = st.get("state") == "playing"
+        idle = st.get("state") == "idle"
+
+        # Ads: freeze everything. A fade-out mid-flight must not leave the
+        # break silent — snap the level back and wait it out.
+        if st.get("ad"):
+            if self._auto_fading:
+                await self._fade("restore")
+                self._auto_fading = False
+                log.info("auto: ad detected — fade cancelled, waiting it out")
+            return
+
+        # Something else changed the track.  If OUR track was in its final
+        # seconds, this is the player's own related-autoplay winning the
+        # end-of-track race — not a human — so take over with our pick
+        # instead of adopting.  Mid-track changes (manual next/prev, or
+        # related-play after a manual start) are adopted: count the old
+        # one as played, keep watching, our picks take over at its end.
+        if vid and self._auto_current and vid != self._auto_current:
+            if self._auto_fading or self._auto_near_end:
+                log.info(
+                    "auto: player auto-advanced at the boundary — taking over"
+                )
+                await self._auto_advance(state)
+                return
+            auto.mark_played(state, self._auto_current)
+            auto.save(state)
+            self._auto_current = vid
+            self._auto_fading = False
+            self._auto_near_end = False
+            log.info("auto: adopted external track %s", vid)
+            return
+        if vid and not self._auto_current:
+            self._auto_current = vid  # daemon started mid-track
+            return
+        if vid == self._auto_current:
+            # Remember where our track is in its life — the flag above is
+            # what tells a boundary autoplay apart from a human action.
+            self._auto_near_end = dur > 0 and pos >= dur - FADE_SECS
+
+        # Nothing loaded: start (or retry after a backoff).
+        if idle or not vid:
+            await self._auto_advance(state)
+            return
+
+        # A user pause during the fade window: snap back, keep waiting.
+        if self._auto_fading and not playing:
+            await self._fade("restore")
+            self._auto_fading = False
+            return
+
+        # Fade-out window: last FADE_SECS seconds, only while actually
+        # playing, only if there IS a next track to fade into.
+        if (
+            playing
+            and not self._auto_fading
+            and self._auto_transition == "volume"
+            and dur > 0
+            and pos >= dur - FADE_SECS
+            and pos < dur - 1
+            and auto.peek(state) is not None
+        ):
+            await self._fade("out")
+            self._auto_fading = True
+            log.info("auto: fade-out at %ds/%ds", pos, dur)
+            return
+
+        # End of track. While a fade is running give it its final second;
+        # otherwise advance as soon as the last second is reached (covers
+        # players that pause-at-end as well as those that keep playing).
+        if dur > 0 and pos >= dur - 1:
+            if self._auto_fading and pos < dur and playing:
+                return
+            await self._auto_advance(state)
+
+    async def _auto_advance(self, state: dict) -> None:
+        """Pick the next track by the rules and start it (under the lock)."""
+        now = time.monotonic()
+        if now < self._auto_backoff_until:
+            return
+        if self._auto_current:
+            auto.mark_played(state, self._auto_current)
+        item = auto.next_item(state)
+        if item is None:
+            auto.save(state)  # history may have been updated anyway
+            return  # enabled but no pools — stay quiet
+        auto.save(state)
+
+        async with self.lock:
+            # Re-check under the lock: a manual `ym play` may have started
+            # something while we were deciding (we may have seen idle
+            # mid-navigation).  If it did, yield — our pick goes back to
+            # the front of the rotation instead of being lost.  Unless our
+            # track was finishing: then anything new on screen is the
+            # boundary race (related-autoplay), which we override.
+            other = None
+            try:
+                if self.page is not None and not self.page.is_closed():
+                    cur = await self.page.evaluate(STATE_JS)
+                    if isinstance(cur, dict):
+                        other = cur.get("videoId")
+            except Exception:  # noqa: BLE001
+                other = None
+            boundary = self._auto_fading or self._auto_near_end
+            if (
+                other
+                and other not in (self._auto_current, item["video_id"])
+                and not boundary
+            ):
+                state["order"].insert(0, item["video_id"])
+                auto.save(state)
+                self._auto_current = other
+                self._auto_fading = False
+                self._auto_near_end = False
+                log.info("auto: yielding to manual play (%s)", other)
+                return
+            res = await self._play_video(
+                item["video_id"], fade=(self._auto_transition == "volume")
+            )
+
+        if res.get("ok"):
+            self._auto_current = item["video_id"]
+            self._auto_fails = 0
+            self._auto_fading = False
+            self._auto_near_end = False
+            log.info("auto: next → %s — %s", item.get("title"), item.get("artist"))
+            return
+
+        # Failed (walled video, broken stream…): skip it, back off, and
+        # give up entirely after a run of failures — probably a wall,
+        # not a transient error.
+        auto.mark_played(state, item["video_id"])
+        auto.save(state)
+        self._auto_current = None
+        self._auto_fails += 1
+        self._auto_backoff_until = now + AUTO_BACKOFF
+        await self._fade("restore")  # a fade-out may have left us at 0
+        self._auto_fading = False
+        self._auto_near_end = False
+        log.warning(
+            "auto: play failed (%s) — %s/%s consecutive",
+            res.get("error"), self._auto_fails, AUTO_MAX_FAILS,
+        )
+        if self._auto_fails >= AUTO_MAX_FAILS:
+            state["enabled"] = False
+            auto.save(state)
+            self._refresh_auto_cache()
+            log.warning("auto: disabled after %s failed attempts", AUTO_MAX_FAILS)
+
     # ---------- login ----------
 
     async def _cmd_login(self) -> dict:
@@ -549,8 +831,9 @@ class Daemon:
 
     async def shutdown(self) -> None:
         log.info("shutting down")
-        if self._update_task is not None:
-            self._update_task.cancel()
+        for task in (self._update_task, self._auto_task):
+            if task is not None:
+                task.cancel()
         try:
             if self._ctx_alive and self.context is not None:
                 await self.context.close()
@@ -595,7 +878,9 @@ async def amain() -> None:
         pass
 
     daemon = Daemon()
+    daemon._refresh_auto_cache()
     daemon._update_task = asyncio.create_task(daemon._update_loop())
+    daemon._auto_task = asyncio.create_task(daemon._auto_loop())
     server = await asyncio.start_unix_server(daemon.handle, path=sock, backlog=8)
     daemon.server = server
     try:

@@ -165,6 +165,7 @@ def _cmd_set(args) -> int:
         print(f"text: {cfg['text']}")
         print(f"art_size: {cfg['art_size']}")
         print(f"art: {cfg['art']}")
+        print(f"transition: {cfg['transition']}")
         return 0
     if args.key == "text":
         if not args.value:
@@ -176,13 +177,60 @@ def _cmd_set(args) -> int:
             print(f"usage: ym set art <{'|'.join(arts.SLUGS)}>", file=sys.stderr)
             return 2
         cfg["art"] = args.value
+    elif args.key == "transition":
+        if args.value not in settings.TRANSITIONS:
+            print(
+                f"usage: ym set transition <{'|'.join(settings.TRANSITIONS)}>",
+                file=sys.stderr,
+            )
+            return 2
+        cfg["transition"] = args.value
     else:  # size
         if args.value not in ZOOMS:
             print(f"usage: ym set size <{'|'.join(ZOOMS)}>", file=sys.stderr)
             return 2
         cfg["art_size"] = args.value
     cfg = settings.save(cfg)
-    print(f"text: {cfg['text']} · art_size: {cfg['art_size']} · art: {cfg['art']}")
+    print(
+        f"text: {cfg['text']} · art_size: {cfg['art_size']} · art: {cfg['art']}"
+        f" · transition: {cfg['transition']}"
+    )
+    return 0
+
+
+def _format_auto(data: dict) -> str:
+    on = "on" if data.get("enabled") else "off"
+    pools = data.get("pools") or []
+    if not pools:
+        return f"auto: {on} · no pools — ym auto add <query>"
+    names = ", ".join(f"{p['query']} ({p['count']})" for p in pools)
+    out = (
+        f"auto: {on} · pools: {names}"
+        f" · rotation: {data.get('rotation', 0)}"
+        f" · played: {data.get('history', 0)}"
+    )
+    nxt = data.get("next")
+    if nxt and nxt.get("title"):
+        line = f"next: {nxt['title']}"
+        if nxt.get("artist"):
+            line += f" — {nxt['artist']}"
+        out += f"\n{line}"
+    elif data.get("enabled"):
+        out += "\nnext: (nothing to play — add a pool)"
+    return out
+
+
+def _cmd_auto(args) -> int:
+    action = args.action or "status"
+    if action == "add":
+        query = " ".join(args.query or []).strip()
+        if not query:
+            print("usage: ym auto add <query>", file=sys.stderr)
+            return 2
+        data = request("auto", action="add", query=query, timeout=30)
+    else:
+        data = request("auto", action=action)
+    print(_format_auto(data))
     return 0
 
 
@@ -218,9 +266,23 @@ def build_parser() -> argparse.ArgumentParser:
         "set", help="show or change panel settings (persisted across sessions)"
     )
     st.add_argument(
-        "key", nargs="?", choices=("text", "size", "art"), help="setting name"
+        "key",
+        nargs="?",
+        choices=("text", "size", "art", "transition"),
+        help="setting name",
     )
     st.add_argument("value", nargs="?", help="new value")
+    au = sub.add_parser(
+        "auto",
+        help="automatic song selection — seed pools, shuffled, no AI",
+    )
+    au.add_argument(
+        "action",
+        nargs="?",
+        choices=("on", "off", "add", "clear"),
+        help="enable, disable, add a seed pool, or reset",
+    )
+    au.add_argument("query", nargs="*", help="seed query for `add`")
     sub.add_parser("quit", help="stop the daemon and close the browser")
     return p
 
@@ -255,6 +317,7 @@ def main(argv: list[str] | None = None) -> None:
         "open": _cmd_open,
         "login": _cmd_login,
         "set": _cmd_set,
+        "auto": _cmd_auto,
         "quit": _cmd_quit,
     }
     try:

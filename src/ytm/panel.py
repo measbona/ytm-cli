@@ -191,6 +191,10 @@ class Panel:
         def _(event):
             self._spawn(self._volume(mute=True))
 
+        @kb.add("g", filter=mode("panel"))
+        def _(event):
+            self._spawn(self._auto_toggle())
+
         @kb.add("q", filter=mode("panel"))
         def _(event):
             event.app.exit()
@@ -311,6 +315,8 @@ class Panel:
             row = [("class:dim", " ○  Ready to play — press / to search")]
             if s.get("loggedIn") is False:
                 row.append(("class:dim", " · signed out — ym login"))
+            if s.get("auto"):
+                row.append(("class:notice", " · auto"))
             return row
 
         icon = "▶" if state == "playing" else "⏸"
@@ -326,6 +332,8 @@ class Panel:
         left.append(("class:track", head))
         if s.get("loggedIn") is False:
             left.append(("class:dim", " · signed out — ym login"))
+        if s.get("auto"):
+            left.append(("class:notice", " · auto"))
         time_str = f" {fmt_time(s.get('position'))} / {fmt_time(s.get('duration'))} "
         # Truncate/pad the left side so the timestamp stays right-aligned.
         left_width = max(0, inner - len(time_str))
@@ -346,7 +354,7 @@ class Panel:
         hints: list[tuple[str, str]] = [
             ("Space", "play/pause"), ("n", "next"), ("p", "prev"),
             ("/", "search"), ("q", "quit"), ("a", second), ("x", "piece"),
-            ("-/+", "vol"), ("m", "mute"),
+            ("-/+", "vol"), ("m", "mute"), ("g", "auto"),
         ]
         if arts.supports_text(str(self.settings.get("art") or "")):
             hints.append(("t", "text"))
@@ -374,9 +382,9 @@ class Panel:
         # own extras: the ticker keeps `search` + `vol`, the art view keeps
         # `piece` + `text` (they only make sense while the art is on screen).
         if view == "art":
-            shed = ("size", "shorten", "mute", "vol", "search")
+            shed = ("size", "shorten", "mute", "auto", "vol", "search")
         else:
-            shed = ("size", "shorten", "mute", "text", "piece")
+            shed = ("size", "shorten", "mute", "auto", "text", "piece")
         step = 0
         while total(row) > inner and step < len(shed):
             if shed[step] == "shorten":
@@ -631,6 +639,26 @@ class Panel:
             if data.get("muted"):
                 note += " (muted)"
             st.notice = note
+        self._invalidate()
+
+    async def _auto_toggle(self) -> None:
+        """Panel `g`: turn auto mode on/off; shows the result as a notice."""
+        st = self.state
+        try:
+            data = await asyncio.to_thread(
+                request, "auto", action="toggle", timeout=15
+            )
+        except (DaemonError, OSError) as e:
+            st.notice = _friendly(e)
+        else:
+            pools = len(data.get("pools") or [])
+            if data.get("enabled"):
+                st.notice = f"auto on · {pools} pool{'s' if pools != 1 else ''}"
+            else:
+                st.notice = "auto off"
+            # Pull a fresh status so the `· auto` badge shows (or clears)
+            # immediately instead of on the next half-second poll.
+            self._spawn(self._fetch_status())
         self._invalidate()
 
     async def _play_selected(self, index: int | None = None) -> None:

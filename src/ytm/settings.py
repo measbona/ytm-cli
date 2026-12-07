@@ -1,7 +1,8 @@
 """Persistent settings — survive `ym quit` across sessions.
 
 Stored as JSON at ~/.config/ytm/config.json:
-  {"text": "YTM", "art_size": "small", "art": "extruded-spin", "volume": 100}
+  {"text": "YTM", "art_size": "small", "art": "extruded-spin",
+   "volume": 100, "transition": "volume"}
 
 `volume` is written by the daemon (ym volume / panel -,+ keys) while the
 others belong to the panel and CLI — so long-lived writers (the panel)
@@ -18,7 +19,11 @@ from .ascii_art import DEFAULT_WORD, ZOOMS, clean_word
 from .protocol import config_dir
 
 DEFAULTS = {"text": DEFAULT_WORD, "art_size": "small", "art": arts.DEFAULT_ART,
-            "volume": 100}
+            "volume": 100, "transition": "volume"}
+
+# How auto mode moves between tracks: a volume fade (duck out, fade in),
+# a hard cut with no transition, or — once it lands — a real crossfade.
+TRANSITIONS = ("volume", "off")
 
 
 def _path():
@@ -31,6 +36,10 @@ def _volume(v) -> int:
     except (TypeError, ValueError):
         return DEFAULTS["volume"]
     return n if 0 <= n <= 100 else DEFAULTS["volume"]
+
+
+def _transition(v) -> str:
+    return v if v in TRANSITIONS else DEFAULTS["transition"]
 
 
 def load() -> dict:
@@ -52,6 +61,8 @@ def load() -> dict:
         cfg["art"] = art
     if "volume" in data:
         cfg["volume"] = _volume(data["volume"])
+    if "transition" in data:
+        cfg["transition"] = _transition(data["transition"])
     return cfg
 
 
@@ -66,6 +77,7 @@ def save(cfg: dict) -> dict:
         if cfg.get("art") in arts.SLUGS
         else DEFAULTS["art"],
         "volume": _volume(cfg.get("volume")),
+        "transition": _transition(cfg.get("transition")),
     }
     try:
         _path().write_text(json.dumps(out, indent=2) + "\n")

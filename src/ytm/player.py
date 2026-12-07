@@ -60,6 +60,31 @@ STATE_JS = r"""
     loggedIn = !!document.querySelector('ytmusic-nav-bar #avatar-btn');
   }
 
+  let ad = false;
+  try {
+    // Structural markers first (only when actually on screen — a stale,
+    // hidden node must not freeze auto mode forever).
+    const visible = (sel) => {
+      const el = document.querySelector(sel);
+      return !!el && el.offsetParent !== null;
+    };
+    ad = visible('.ad-showing') || visible('ytmusic-player .ad-showing')
+      || visible('.ad-overlay') || visible('ytmusic-player ad-overlay');
+  } catch (e) {}
+  if (!ad && (title || artist)) {
+    // Then the localized ad copy the player bar shows during a break.
+    // Strip zero-width chars first — Khmer text carries U+200B between
+    // words ("ការ​ផ្សាយ​ពាណិជ្ជកម្ម" = advertisement).
+    const blob = ((title || '') + ' ' + (artist || ''))
+      .replace(/[\u200b-\u200d\ufeff]/g, '');
+    ad = /ផ្សាយ|advertisement|up next after/i.test(blob);
+  }
+
+  const dur = (v && isFinite(v.duration)) ? Math.floor(v.duration) : 0;
+  // Songs can mention ads; real ads are short — never trust the flag on
+  // a long track.
+  if (ad && dur > 75) ad = false;
+
   const state = !v ? 'idle' : (v.paused ? 'paused' : 'playing');
   return {
     state: state,
@@ -69,7 +94,8 @@ STATE_JS = r"""
     art_url: artUrl,
     videoId: videoId,
     position: v ? Math.floor(v.currentTime || 0) : 0,
-    duration: (v && isFinite(v.duration)) ? Math.floor(v.duration) : 0,
+    duration: dur,
+    ad: ad,
     loggedIn: loggedIn,
     url: location.href,
   };
@@ -181,6 +207,61 @@ VOLUME_JS = r"""
 }
 """
 
+# Volume fades for auto-mode transitions.  `action`:
+#   'out'     ramp the current level down to 0 over `ms`
+#   'in'      jump to 0, ramp up to the remembered level over `ms`
+#   'restore' cancel any ramp and snap back to the remembered level
+# Sets window.__ymRamp while ramping so DAEMON_INIT_JS's re-assert (which
+# would otherwise instantly undo us on the next volumechange) stays out of
+# the way.  Never touches mute, never writes the remembered level.
+# Steps on setTimeout (not rAF): timers run even in a backgrounded window.
+FADE_JS = r"""
+(op) => {
+  const v = document.querySelector('video');
+  const ms = Math.max(200, Math.min(10000, op.ms || 2000));
+  const saved = () => {
+    try {
+      const n = parseInt(localStorage.getItem('ymVolume'), 10);
+      return isNaN(n) ? 100 : Math.max(0, Math.min(100, n));
+    } catch (e) { return 100; }
+  };
+  if (!v) { window.__ymRamp = false; return {ok: false}; }
+  try {
+    if (op.action === 'restore') {
+      window.__ymRamp = false;
+      v.volume = saved() / 100;
+      return {ok: true, volume: Math.round(v.volume * 100)};
+    }
+    const from = op.action === 'in' ? 0 : v.volume * 100;
+    const to = op.action === 'in' ? saved() : 0;
+    if (op.action === 'in') v.volume = 0;
+    // A token (not a bool) so a superseding ramp cancels the old loop.
+    const token = {};
+    window.__ymRamp = token;
+    const t0 = Date.now();
+    const step = () => {
+      if (window.__ymRamp !== token) return;  // superseded or cancelled
+      const p = Math.min(1, (Date.now() - t0) / ms);
+      try { v.volume = (from + (to - from) * p) / 100; } catch (e) {}
+      if (p < 1) {
+        setTimeout(step, 50);
+      } else if (op.action === 'out') {
+        // Fade-out deliberately leaves __ymRamp set: the level must stay
+        // at 0 until the next track fades in (or restore snaps it back),
+        // or the init script would instantly undo us.
+      } else {
+        window.__ymRamp = false;
+      }
+    };
+    setTimeout(step, 50);
+    return {ok: true};
+  } catch (e) {
+    window.__ymRamp = false;
+    return {ok: false, error: String(e)};
+  }
+}
+"""
+
 # Re-assert the remembered volume AND mute around the player's own
 # handling (it resets both whenever media loads), and treat a drag of the
 # real volume slider as the new remembered level.  Runs at document start
@@ -204,6 +285,8 @@ DAEMON_INIT_JS = r"""
   };
   const isVideo = (t) => !!t && t.tagName === 'VIDEO';
   const assert = (v) => {
+    // A volume fade (auto mode) owns the level right now — hands off.
+    if (window.__ymRamp) return;
     const n = want();
     if (n !== null && Math.round(v.volume * 100) !== n) {
       try { v.volume = n / 100; } catch (e) {}
