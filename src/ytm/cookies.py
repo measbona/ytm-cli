@@ -12,10 +12,10 @@ Linux).
 
 from __future__ import annotations
 
-import glob
 import logging
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -29,20 +29,64 @@ CHROME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
 
 IS_MACOS = platform.system() == "Darwin"
 
-# First existing database wins — one source of truth (Brave is the daily driver).
-_DB_PATTERNS = [
-    # Linux (snap)
-    "~/snap/brave/current/.config/BraveSoftware/Brave-Browser/*/Cookies",
-    "~/snap/chromium/current/.config/chromium/*/Cookies",
-    # Linux (native)
-    "~/.config/BraveSoftware/Brave-Browser/*/Cookies",
-    "~/.config/chromium/*/Cookies",
-    "~/.config/google-chrome/*/Cookies",
-    # macOS
-    "~/Library/Application Support/BraveSoftware/Brave-Browser/*/Cookies",
-    "~/Library/Application Support/Chromium/*/Cookies",
-    "~/Library/Application Support/Google/Chrome/*/Cookies",
+# Browser cookie stores.  Probed by DIRECT PATH only — never by directory
+# listing: macOS TCC blocks readdir for non-privileged processes (that was
+# the "no database found" bug), while stat/open on a known path works once
+# Full Disk Access is granted.  (family, display name, roots)
+_BROWSERS = [
+    ("brave", "Brave", [
+        "~/Library/Application Support/BraveSoftware/Brave-Browser",
+        "~/.config/BraveSoftware/Brave-Browser",
+        "~/snap/brave/current/.config/BraveSoftware/Brave-Browser",
+    ]),
+    ("chrome", "Chrome", [
+        "~/Library/Application Support/Google/Chrome",
+        "~/.config/google-chrome",
+        "~/snap/google-chrome/current/.config/google-chrome",
+    ]),
+    ("chromium", "Chromium", [
+        "~/Library/Application Support/Chromium",
+        "~/.config/chromium",
+        "~/snap/chromium/current/.config/chromium",
+    ]),
+    ("edge", "Edge", [
+        "~/Library/Application Support/Microsoft Edge",
+        "~/.config/microsoft-edge",
+    ]),
 ]
+_PROFILES = ("Default", "Profile 1", "Profile 2", "Profile 3")
+
+# Supported families (Chromium-family cookie encryption only).
+_SUPPORTED = {fam for fam, _n, _r in _BROWSERS}
+
+# macOS bundle ids → (family | None, display name).  None family =
+# unsupported browser (its cookies can't be read).
+_BUNDLE_IDS = {
+    "com.brave.browser": ("brave", "Brave"),
+    "com.google.chrome": ("chrome", "Chrome"),
+    "com.google.chrome.canary": ("chrome", "Chrome Canary"),
+    "org.chromium.chromium": ("chromium", "Chromium"),
+    "com.microsoft.edgemac": ("edge", "Edge"),
+    "com.microsoft.msedge": ("edge", "Edge"),
+    "com.apple.safari": (None, "Safari"),
+    "org.mozilla.firefox": (None, "Firefox"),
+    "company.thebrowser.Browser": ("brave", "Arc"),  # Arc: Chromium cookies
+}
+# Linux .desktop stem → (family | None, display name)
+_DESKTOP_IDS = {
+    "brave-browser": ("brave", "Brave"),
+    "brave-browser-beta": ("brave", "Brave"),
+    "google-chrome": ("chrome", "Chrome"),
+    "google-chrome-stable": ("chrome", "Chrome"),
+    "chromium": ("chromium", "Chromium"),
+    "chromium-browser": ("chromium", "Chromium"),
+    "microsoft-edge": ("edge", "Edge"),
+    "firefox": (None, "Firefox"),
+    "firefox-esr": (None, "Firefox"),
+    "safari": (None, "Safari"),
+}
+
+_default_cache: tuple[str | None, str] | None = None
 
 # macOS Keychain items holding each browser's "safe storage" passphrase.
 _KEYCHAIN_ITEMS = {
@@ -55,13 +99,125 @@ _KEYCHAIN_ITEMS = {
 _SCOPE = "(host_key GLOB '*youtube.com' OR host_key GLOB '*google.com')"
 
 
-def find_cookie_db() -> str | None:
-    for pattern in _DB_PATTERNS:
-        hits = sorted(glob.glob(os.path.expanduser(pattern)))
-        if hits:
-            # "Default" profile sorts first among normal profile names.
-            return hits[0]
-    return None
+def default_browser() -> tuple[str | None, str]:
+    """The OS default browser as (family, display name).
+
+    family is a _BROWSERS family, or None when unsupported/undetectable
+    (display still names it, for the error message).
+    """
+    global _default_cache
+    if _default_cache is not None:
+        return _default_cache
+
+    def done(result: tuple[str | None, str]) -> tuple[str | None, str]:
+        global _default_cache
+        _default_cache = result
+        return result
+
+    bundle = None
+    if IS_MACOS:
+        try:
+            res = subprocess.run(
+                [
+                    "defaults", "read",
+                    "com.apple.LaunchServices/com.apple.launchservices.secure",
+                    "LSHandlers",
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            if res.returncode == 0:
+                for block in res.stdout.split("},"):
+                    if not re.search(r"LSHandlerURLScheme\s*=\s*\"?https\"?", block):
+                        continue
+                    bm = re.search(r"LSHandlerBundleID\s*=\s*\"?([^\";\n]+?)\"?\s*;", block)
+                    if bm:
+                        bundle = bm.group(1)
+                        break
+                    # The entry's own RoleAll is the LAST one: a nested
+                    # LSHandlerPreferredVersions block carries its own
+                    # (version-number) RoleAll first.
+                    roles = re.findall(
+                        r"LSHandlerRoleAll\s*=\s*\"?([^\";\n]+?)\"?\s*;", block
+                    )
+                    if roles:
+                        bundle = roles[-1]
+                        break
+        except Exception as e:  # noqa: BLE001 — detection is best effort
+            log.debug("default browser detection failed: %r", e)
+        if bundle:
+            if bundle in _BUNDLE_IDS:
+                return done(_BUNDLE_IDS[bundle])
+            # Unknown bundle: guess from the id, mark unsupported.
+            return done((None, bundle.rsplit(".", 1)[-1].capitalize()))
+    else:
+        try:
+            res = subprocess.run(
+                ["xdg-settings", "get", "default-web-browser"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if res.returncode == 0:
+                stem = res.stdout.strip().removesuffix(".desktop")
+                if stem in _DESKTOP_IDS:
+                    return done(_DESKTOP_IDS[stem])
+                if stem:
+                    return done((None, stem))
+        except Exception as e:  # noqa: BLE001
+            log.debug("default browser detection failed: %r", e)
+    return done((None, "your browser"))
+
+
+def find_cookie_dbs() -> list[str]:
+    """Cookie databases to import from, default browser first.
+
+    Direct-path probing only (see _BROWSERS): a blocked directory listing
+    must not hide files we could still open.
+    """
+    fam, _ = default_browser()
+    out: list[str] = []
+    order = sorted(
+        range(len(_BROWSERS)),
+        key=lambda i: (0 if _BROWSERS[i][0] == fam else 1, i),
+    )
+    for i in order:
+        _fam, _name, roots = _BROWSERS[i]
+        for root in roots:
+            for prof in _PROFILES:
+                path = os.path.join(os.path.expanduser(root), prof, "Cookies")
+                try:
+                    if os.path.exists(path):
+                        out.append(path)
+                except OSError:
+                    pass
+    return out
+
+
+def open_in_default_browser(url: str) -> bool:
+    """Open a URL in the user's default browser (best effort)."""
+    cmd = ["open", url] if IS_MACOS else ["xdg-open", url]
+    try:
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError as e:
+        log.debug("cannot open browser: %r", e)
+        return False
+
+
+def _browser_name(path: str) -> str:
+    for _fam, name, roots in _BROWSERS:
+        if any(token in path for token in (roots[0].split("/")[-1],)):
+            return name
+    for token, name in (
+        ("BraveSoftware", "Brave"), ("Google/Chrome", "Chrome"),
+        ("Microsoft Edge", "Edge"), ("Chromium", "Chromium"),
+    ):
+        if token in path:
+            return name
+    return "your browser"
 
 
 def _keychain_passwords() -> list[bytes]:
@@ -224,26 +380,72 @@ def _copy_db(db_path: str) -> tuple[str, str | None]:
     return dst, tmpdir
 
 
-def import_session_cookies() -> list[dict]:
-    """Return Playwright-ready cookies for youtube.com/google.com, best effort."""
-    found = find_cookie_db()
-    if not found:
-        log.info("no Brave/Chrome cookie database found")
-        return []
-    db_path, tmpdir = _copy_db(found)
-    try:
+def import_session_cookies() -> tuple[list[dict], str, str]:
+    """Playwright-ready cookies for youtube.com/google.com, best effort.
+
+    Returns (cookies, status, detail):
+      ok         — cookies imported (may still be empty: browser has none)
+      no_browser — no Chromium-family profile found on disk
+      permission — profiles found but unreadable (macOS Full Disk Access)
+      decrypt    — store readable but nothing decryptable (Keychain denied)
+    `detail` names the blocked browser for permission errors.
+    """
+    dbs = find_cookie_dbs()
+    if not dbs:
+        log.info("no Chrome/Brave/Edge/Chromium cookie database found")
+        return [], "no_browser", ""
+
+    out: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    blocked: str | None = None
+    read_any = False
+    decrypt_failed = False
+
+    for path in dbs:
         try:
-            db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        except sqlite3.Error as e:
-            log.warning("cannot open %s: %r", db_path, e)
-            return []
-        return _read_cookies(db, found)
-    finally:
-        if tmpdir:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            with open(path, "rb"):
+                pass
+        except PermissionError:
+            blocked = blocked or _browser_name(path)
+            log.debug("cannot read %s (Full Disk Access?)", path)
+            continue
+        except OSError as e:
+            log.debug("cannot open %s: %r", path, e)
+            continue
+        read_any = True
+
+        db_path, tmpdir = _copy_db(path)
+        try:
+            try:
+                db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            except sqlite3.Error as e:
+                log.warning("cannot open %s: %r", path, e)
+                continue
+            cookies, skipped, had_encrypted = _read_cookies(db, path)
+        finally:
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        if had_encrypted and not cookies:
+            decrypt_failed = True
+        # Default browser's rows come first and win on collisions.
+        for cookie in cookies:
+            key = (cookie["domain"], cookie["name"], cookie["path"])
+            if key not in seen:
+                seen.add(key)
+                out.append(cookie)
+
+    if not read_any:
+        return [], "permission", blocked or "your browser"
+    if decrypt_failed and not out:
+        return [], "decrypt", blocked or ""
+    log.info("imported %d cookies total from %d database(s)", len(out), len(dbs))
+    return out, "ok", ""
 
 
-def _read_cookies(db: sqlite3.Connection, source: str) -> list[dict]:
+def _read_cookies(
+    db: sqlite3.Connection, source: str
+) -> tuple[list[dict], int, bool]:
+    """(cookies, skipped, had_encrypted_rows) for one database."""
     with db:
         rows = db.execute(
             f"SELECT name, host_key, path, value, encrypted_value, is_secure,"
@@ -264,9 +466,12 @@ def _read_cookies(db: sqlite3.Connection, source: str) -> list[dict]:
 
         out: list[dict] = []
         skipped = 0
+        had_encrypted = False
         for name, host, path, value, enc, secure, httponly, samesite, expires in rows:
             raw: bytes | None = None
             if enc:
+                if bytes(enc)[:3] in (b"v10", b"v11"):
+                    had_encrypted = True
                 raw = _decrypt(key, bytes(enc)) if key else None
             if raw is None and value:
                 raw = str(value).encode("utf-8")
@@ -290,5 +495,5 @@ def _read_cookies(db: sqlite3.Connection, source: str) -> list[dict]:
                 cookie["expires"] = ts
             out.append(cookie)
 
-    log.info("imported %d cookies from %s (%d skipped)", len(out), source, skipped)
-    return out
+    log.info("read %d cookies from %s (%d skipped)", len(out), source, skipped)
+    return out, skipped, had_encrypted

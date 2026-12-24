@@ -96,6 +96,12 @@ STATE_JS = r"""
     position: v ? Math.floor(v.currentTime || 0) : 0,
     duration: dur,
     ad: ad,
+    // Media health: err = MediaError.code (2 network, 4 unsupported…),
+    // ready = readyState (-1 = no element).  ready < 1 with a videoId and
+    // a finite duration of 0 means metadata never arrived — the "paused
+    // dead player" state where play() silently does nothing.
+    err: (v && v.error) ? v.error.code : 0,
+    ready: v ? v.readyState : -1,
     loggedIn: loggedIn,
     url: location.href,
   };

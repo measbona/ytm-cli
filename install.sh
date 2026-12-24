@@ -81,6 +81,7 @@ else
   echo "    run: $bindir/ym --help"
 fi
 if [ "$os" = "Darwin" ]; then
-  echo "    note: 'ym login' may show a Keychain prompt while importing cookies"
-  echo "          (allow it, or sign in by hand in the window it opens)"
+  echo "    note: 'ym login' copies the session from your default browser —"
+  echo "          allow the Keychain prompt; if it reports Full Disk Access,"
+  echo "          enable it for your terminal (System Settings → Privacy)"
 fi

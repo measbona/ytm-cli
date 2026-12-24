@@ -20,7 +20,10 @@ def format_status(st: dict) -> str:
     if state == "idle":
         return "Nothing playing."
     icon = "▶" if state == "playing" else "⏸"
-    return f"{icon} {head}  {fmt_time(st.get('position'))}/{fmt_time(st.get('duration'))}"
+    line = f"{icon} {head}  {fmt_time(st.get('position'))}/{fmt_time(st.get('duration'))}"
+    if st.get("err") or 0 <= int(st.get("ready", 4)) < 1:
+        line += "  ⚠ media not loading — ym play reloads it"
+    return line
 
 
 def _cmd_status(_args) -> int:
@@ -93,16 +96,24 @@ def _cmd_open(_args) -> int:
 
 
 def _cmd_login(_args) -> int:
-    """Open the browser window and wait until the session is signed in.
+    """Import the session from the default browser — no sign-in window.
 
-    If the profile is already signed in this returns immediately without
-    showing a window at all.
+    If the profile already holds a session this returns immediately; if the
+    browser does, its cookies are copied over silently; otherwise the
+    default browser opens at YouTube Music and we poll until the sign-in
+    lands there.
     """
     data = request("login", timeout=60)
     if data.get("loggedIn"):
-        print("already signed in ✓")
+        if data.get("via") == "profile":
+            print("already signed in ✓")
+        else:
+            print("signed in ✓ (session imported from your browser)")
         return 0
-    print("browser window opened — sign in there (waiting up to 3 minutes)…")
+    print(
+        f"opened {data.get('browser') or 'your default browser'} — "
+        "sign in to YouTube Music there (waiting up to 3 minutes)…"
+    )
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         time.sleep(1.5)
@@ -111,12 +122,13 @@ def _cmd_login(_args) -> int:
         except (DaemonError, TimeoutError, OSError):
             continue  # transient (page navigating, …) — keep polling
         if st.get("loggedIn"):
-            print("signed in ✓ — you can close the window")
+            print("signed in ✓")
             return 0
-        if st.get("window_closed"):
-            print("the window was closed before sign-in finished")
-            return 1
-    print("timed out — finish signing in in the window, then run ym login again")
+    print(
+        "didn't detect a sign-in — finish signing in in the browser, then "
+        "run ym login again (if it keeps timing out: allow the Keychain "
+        "“Safe Storage” prompt and check Full Disk Access — README → Login)"
+    )
     return 1
 
 

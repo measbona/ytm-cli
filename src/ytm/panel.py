@@ -330,6 +330,8 @@ class Panel:
         if s.get("album"):
             head += f" · {s['album']}"
         left.append(("class:track", head))
+        if s.get("err") or 0 <= int(s.get("ready", 4)) < 1:
+            left.append(("class:err", " ⚠ media"))
         if s.get("loggedIn") is False:
             left.append(("class:dim", " · signed out — ym login"))
         if s.get("auto"):

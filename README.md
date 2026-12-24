@@ -182,7 +182,7 @@ ym volume 70                   # set it (0-100, saved — re-applied per track)
 ym volume up                   # +10 (also: down)
 ym volume mute                 # toggle mute (unmute too)
 ym search "daft punk"     # numbered top-10 list
-ym login                  # optional: sign in (opens a window, only if needed)
+ym login                  # optional: sign in via your default browser's session
 ym open                   # show the browser window (close it to go back to background)
 ym quit                   # stop daemon + close browser
 ```
@@ -200,10 +200,12 @@ ym panel / ym commands ── unix socket ──▶ ym daemon
   `~/.config/ytm/profile`, running **headless by default**: no window, no dock
   icon, ever — during normal use.
 - **No sign-in needed**: playback, search and controls all work signed-out.
-  `ym login` is the only command that shows a window, and only when the
-  profile isn't already signed in — it optionally imports your session
-  cookies from Brave/Chrome, and otherwise just leaves the window open for
-  you to sign in by hand.
+  `ym login` never shows a window — it copies the session out of your
+  **default browser's** cookie store (Chrome/Brave/Edge/Chromium). Already
+  signed into YouTube Music there? It just works, silently; if not, your
+  default browser opens at music.youtube.com, you sign in there, and the
+  session travels back as cookies. `ym open` is the only command that
+  shows a window.
 - `ym open` shows the window on demand; closing it returns to headless on the
   next command.
 
@@ -298,13 +300,17 @@ video needs sign-in (e.g. age-restricted).
 - **Logs**: `~/.cache/ytm/ymd.log`
 - **macOS Keychain prompt**: `ym login` may ask for permission to read your
   browser's "Safe Storage" key during cookie import — click *Allow* (or
-  *Always Allow*). If you deny it, the import is skipped and you can just sign
-  in by hand in the window that `ym login` keeps open.
+  *Always Allow*).
+- **"can't read … cookie store" (Full Disk Access)**: macOS blocks reading
+  another app's data until you allow it — System Settings → Privacy &
+  Security → Full Disk Access → add your **terminal**, quit & reopen it,
+  then run `ym quit && ym login` from that terminal. (The daemon inherits
+  the permission of whatever terminal started it, so the restart matters.)
 - **"this video needs sign-in"**: some videos (age-restricted, certain
   region locks) require a signed-in session — run `ym login`.
-- **"This browser or app may not be secure"**: Google blocks *interactive*
-  sign-ins from automated browsers. If hand sign-in fails, let `ym login`
-  import cookies from Brave/Chrome instead (that's the reliable path).
+- **"This browser or app may not be secure"**: you'll never hit this —
+  `ym login` never signs in inside the automated browser, it copies the
+  session from your own default browser instead.
 - **Reset panel settings**: delete `~/.config/ytm/config.json` (back to `YTM` + `small`)
 - **Reset the session**: delete `~/.config/ytm/profile` (sign in again with
   `ym login`)

@@ -41,6 +41,7 @@ AUTO_TICK = 0.5  # seconds between auto-mode state checks
 AUTO_CACHE = 2.0  # seconds between state-file re-reads
 AUTO_BACKOFF = 5.0  # seconds to wait after a failed auto-advance
 AUTO_MAX_FAILS = 3  # consecutive failures before auto mode gives up
+MEDIA_GRACE = 4.0  # seconds a fresh load gets before it counts as stuck
 
 
 def _default_ua() -> str:
@@ -68,6 +69,21 @@ def _err(code: str, message: str) -> dict:
     return {"ok": False, "error": code, "message": message}
 
 
+def _permission_hint(browser: str) -> str:
+    """Remediation for a cookie store macOS won't let us read."""
+    if sys.platform == "darwin":
+        return (
+            f"can't read {browser}'s cookie store — macOS blocks it without "
+            "Full Disk Access. System Settings → Privacy & Security → Full "
+            "Disk Access → add your terminal, then from that terminal run: "
+            "ym quit && ym login"
+        )
+    return (
+        f"can't read {browser}'s cookie store — check permissions on the "
+        "browser's Cookies file, then run ym login again"
+    )
+
+
 class Daemon:
     def __init__(self) -> None:
         self.server = None
@@ -77,7 +93,7 @@ class Daemon:
         self.page = None
         self._ctx_alive = False
         self._visible = False  # current context was launched with a window
-        self._awaiting_login = False  # a visible login window is open, waiting for the user
+        self._awaiting_default: str | None = None  # default-browser sign-in in flight
         self._vol_hooked = False  # current document has the volume listener
         self.update_behind: int | None = None  # commits behind origin/main
         self._update_task: asyncio.Task | None = None
@@ -91,6 +107,11 @@ class Daemon:
         self._auto_near_end = False  # our track is in its final seconds
         self._auto_fails = 0  # consecutive failed advances
         self._auto_backoff_until: float = 0.0
+        # Media health watchdog: when the current load began, which video
+        # already got its one reload attempt, and which one is dead.
+        self._media_started_at: float = time.monotonic()
+        self._media_reload_vid: str | None = None
+        self._media_dead_vid: str | None = None
 
     # ---------- browser lifecycle ----------
 
@@ -112,33 +133,43 @@ class Daemon:
         self._visible = False
         self._vol_hooked = False
 
-    async def _import_session_cookies(self) -> None:
-        """Copy the signed-in session from the user's real browser (Brave/Chrome).
+    async def _import_cookies(self) -> tuple[list[dict], str, str]:
+        """(cookies, status, detail) from the default browser's cookie store."""
+        from .cookies import import_session_cookies
 
-        Google blocks sign-in from automation-driven browsers, so the session
-        comes from the browser the user already uses instead. Cookies are added
-        one by one: CDP rejects the whole batch if a single cookie is invalid.
-        """
+        return await asyncio.to_thread(import_session_cookies)
+
+    async def _inject_cookies(self, cookies: list[dict]) -> None:
+        """Add cookies one by one: CDP rejects the whole batch if a single
+        cookie is invalid."""
+        added = 0
+        failures: list[str] = []
+        for c in cookies:
+            try:
+                await self.context.add_cookies([c])
+                added += 1
+            except Exception as e:  # noqa: BLE001 — skip rejected cookies
+                failures.append(
+                    f"{c.get('name')}@{c.get('domain')} path={c.get('path')!r} "
+                    f"expires={c.get('expires')} sameSite={c.get('sameSite')!r}: {e}"
+                )
+        log.info("session: added %d/%d cookies", added, len(cookies))
+        for f in failures[:5]:
+            log.warning("cookie rejected: %s", f)
+
+    async def _page_signed_in(self) -> bool:
+        """Land on YouTube Music and report its signed-in flag."""
         try:
-            from .cookies import import_session_cookies
-
-            cookies = await asyncio.to_thread(import_session_cookies)
-            added = 0
-            failures: list[str] = []
-            for c in cookies:
-                try:
-                    await self.context.add_cookies([c])
-                    added += 1
-                except Exception as e:  # noqa: BLE001 — skip rejected cookies
-                    failures.append(
-                        f"{c.get('name')}@{c.get('domain')} path={c.get('path')!r} "
-                        f"expires={c.get('expires')} sameSite={c.get('sameSite')!r}: {e}"
-                    )
-            log.info("session: added %d/%d cookies", added, len(cookies))
-            for f in failures[:5]:
-                log.warning("cookie rejected: %s", f)
-        except Exception:  # noqa: BLE001 — session import is best effort
-            log.exception("session cookie import failed")
+            if "music.youtube.com" not in (self.page.url or ""):
+                await self.page.goto(
+                    HOME_URL, wait_until="domcontentloaded", timeout=30000
+                )
+            else:
+                await self.page.reload(wait_until="domcontentloaded", timeout=30000)
+            state = await self.page.evaluate(STATE_JS)
+            return bool(state.get("loggedIn"))
+        except Exception:  # noqa: BLE001 — page mid-navigation; next poll retries
+            return False
 
     async def ensure_browser(self, visible: bool = False) -> None:
         if self.context is not None and not self._ctx_alive:
@@ -326,6 +357,37 @@ class Daemon:
         if state.get("state") == "idle":
             return _err("nothing_playing", "nothing is playing — press / to search")
 
+        if cmd in ("play", "toggle"):
+            # A dead element (error / metadata never arrived) ignores
+            # play() silently — reload the track instead of no-op'ing.
+            # toggle only recovers when it would start playback; pausing a
+            # broken track works fine as-is.
+            broken = int(state.get("err") or 0) > 0 or 0 <= int(
+                state.get("ready", 4)
+            ) < 1
+            wants_play = cmd == "play" or state.get("state") == "paused"
+            vid = state.get("videoId")
+            if (
+                broken
+                and wants_play
+                and time.monotonic() - self._media_started_at > MEDIA_GRACE
+            ):
+                if vid:
+                    log.warning(
+                        "media stuck (err=%s ready=%s) — reloading %s on %s",
+                        state.get("err"), state.get("ready"), vid, cmd,
+                    )
+                    # play_video now verifies media came up: ok means it
+                    # plays, an error is the honest "won't load" answer.
+                    return await self._play_video(vid)
+                # No track id to reload (the page lost it) — clean slate.
+                log.warning("media stuck with no video id — back to home")
+                await self.page.goto(
+                    HOME_URL, wait_until="domcontentloaded", timeout=30000
+                )
+                self._media_started_at = time.monotonic()
+                return _ok(await self.page.evaluate(STATE_JS))
+
         if cmd in ("toggle", "play", "pause"):
             res = await self.page.evaluate(CONTROL_JS, cmd)
             if not res.get("ok"):
@@ -434,6 +496,7 @@ class Daemon:
         `fade=True` (auto mode's volume transition) starts from silence and
         ramps up to the remembered level instead of hard-applying it.
         """
+        self._media_started_at = time.monotonic()
         await self.page.goto(
             f"{HOME_URL}/watch?v={vid}", wait_until="domcontentloaded", timeout=30000
         )
@@ -475,8 +538,23 @@ class Daemon:
             )
         except Exception:  # noqa: BLE001
             pass
-        await asyncio.sleep(0.3)
-        state = await self.page.evaluate(STATE_JS)
+        # Media must actually come up: poll briefly for metadata.  A
+        # sourceless element reports "playing" while play() silently
+        # no-ops — calling that ok would be fake success (the exact
+        # "paused and I can't play it back" trap).
+        try:
+            await asyncio.sleep(0.3)
+            deadline = time.monotonic() + 2.5
+            while True:
+                state = await self.page.evaluate(STATE_JS)
+                if int(state.get("ready") or 0) >= 1 or int(state.get("err") or 0):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.4)
+        except Exception as e:  # noqa: BLE001 — nav race, context died (ym login)
+            return _err("control_failed", str(e) or type(e).__name__)
+
         if not started or state.get("state") == "idle":
             # No player on a watch page: age-restricted videos are walled
             # for signed-out sessions; anything else just failed to start.
@@ -486,17 +564,19 @@ class Daemon:
                     "this video needs sign-in — run `ym login` and try again",
                 )
             return _err("playback_failed", "the video did not start playing")
-        video_err = await self.page.evaluate(
-            "() => { const v = document.querySelector('video');"
-            " return v && v.error ? v.error.code : 0; }"
-        )
-        if video_err:
+        video_err = int(state.get("err") or 0)
+        if video_err or int(state.get("ready", -1)) < 1:
             if not state.get("loggedIn"):
                 return _err(
                     "sign_in_required",
                     "this video needs sign-in — run `ym login` and try again",
                 )
-            return _err("playback_failed", f"video error {video_err}")
+            if video_err:
+                return _err("playback_failed", f"video error {video_err}")
+            return _err("playback_failed", "the video did not start playing")
+        # Grace for the media watchdog runs from here: play_video itself
+        # took seconds, and metadata may still be a moment behind.
+        self._media_started_at = time.monotonic()
         return _ok(state)
 
     # ---------- auto mode ----------
@@ -602,6 +682,25 @@ class Daemon:
                 log.info("auto: ad detected — fade cancelled, waiting it out")
             return
 
+        # A track we already gave up on: wait out the backoff, then move
+        # on.  Checked BEFORE adoption so the dead page is never adopted
+        # (and never gets a second reload it doesn't deserve).  If the
+        # media healed meanwhile (network came back, user replayed it),
+        # forget the verdict and carry on normally.
+        if vid and self._media_dead_vid == vid:
+            still_broken = int(st.get("err") or 0) > 0 or 0 <= int(
+                st.get("ready", 4)
+            ) < 1
+            if not still_broken:
+                self._media_dead_vid = None
+            elif now >= self._auto_backoff_until:
+                self._media_dead_vid = None
+                self._auto_current = vid  # ours, so the advance won't yield
+                await self._auto_advance(state)
+                return
+            else:
+                return
+
         # Something else changed the track.  If OUR track was in its final
         # seconds, this is the player's own related-autoplay winning the
         # end-of-track race — not a human — so take over with our pick
@@ -620,10 +719,12 @@ class Daemon:
             self._auto_current = vid
             self._auto_fading = False
             self._auto_near_end = False
+            self._media_started_at = now  # fresh media — grace starts now
             log.info("auto: adopted external track %s", vid)
             return
         if vid and not self._auto_current:
             self._auto_current = vid  # daemon started mid-track
+            self._media_started_at = now
             return
         if vid == self._auto_current:
             # Remember where our track is in its life — the flag above is
@@ -633,6 +734,12 @@ class Daemon:
         # Nothing loaded: start (or retry after a backoff).
         if idle or not vid:
             await self._auto_advance(state)
+            return
+
+        # Broken media (error, or metadata never arrived): the rest of this
+        # tick's logic all needs a duration, so without this watchdog a dead
+        # element hangs the rotation forever — and play() does nothing.
+        if await self._auto_media_guard(state, st, vid, now):
             return
 
         # A user pause during the fade window: snap back, keep waiting.
@@ -664,6 +771,65 @@ class Daemon:
             if self._auto_fading and pos < dur and playing:
                 return
             await self._auto_advance(state)
+
+    async def _auto_media_guard(
+        self, state: dict, st: dict, vid: str, now: float
+    ) -> bool:
+        """Recover from (or skip) a track whose media never comes up.
+
+        Returns True when the tick should stop — the situation is being
+        handled or needs a wait.  Sequence: give the load MEDIA_GRACE
+        seconds, reload the watch page once, and if it's still dead count
+        it like a failed play (history + strike + backoff) so the rotation
+        moves on.  One broken track can never hang auto mode, and three
+        strikes still disable the whole thing (probably a wall, not a blip).
+        """
+        broken = int(st.get("err") or 0) > 0 or 0 <= int(st.get("ready", 4)) < 1
+        if not broken:
+            # Healthy (again) — forget reload/dead state.  This also
+            # self-heals: a track that was given up on but then loads
+            # (network came back) simply plays on.
+            self._media_reload_vid = None
+            self._media_dead_vid = None
+            return False
+
+        if now - self._media_started_at <= MEDIA_GRACE:
+            return True  # fresh load — give it a moment
+
+        if self._media_reload_vid != vid:
+            # One reload attempt: transient network blips recover here.
+            self._media_reload_vid = vid
+            self._media_started_at = now
+            log.warning(
+                "auto: media stuck (err=%s ready=%s) — reloading %s",
+                st.get("err"), st.get("ready"), vid,
+            )
+            async with self.lock:
+                await self._play_video(vid)
+            self._auto_current = vid
+            return True
+
+        # Reload didn't help — dead track.  Count it as played + a strike,
+        # then let the backoff run; the early check above advances next.
+        log.warning("auto: media won't load — skipping %s", vid)
+        auto.mark_played(state, vid)
+        auto.save(state)
+        self._media_dead_vid = vid
+        self._auto_current = None
+        self._auto_fails += 1
+        # Fresh clock: `now` may predate a long reload attempt.
+        self._auto_backoff_until = time.monotonic() + AUTO_BACKOFF
+        await self._fade("restore")
+        self._auto_fading = False
+        self._auto_near_end = False
+        if self._auto_fails >= AUTO_MAX_FAILS:
+            state["enabled"] = False
+            auto.save(state)
+            self._refresh_auto_cache()
+            log.warning(
+                "auto: disabled after %s failed attempts", AUTO_MAX_FAILS
+            )
+        return True
 
     async def _auto_advance(self, state: dict) -> None:
         """Pick the next track by the rules and start it (under the lock)."""
@@ -720,12 +886,15 @@ class Daemon:
 
         # Failed (walled video, broken stream…): skip it, back off, and
         # give up entirely after a run of failures — probably a wall,
-        # not a transient error.
+        # not a transient error.  Mark the page dead so the tick's early
+        # check advances past it instead of re-adopting it.
         auto.mark_played(state, item["video_id"])
         auto.save(state)
+        self._media_dead_vid = item["video_id"]
         self._auto_current = None
         self._auto_fails += 1
-        self._auto_backoff_until = now + AUTO_BACKOFF
+        # Fresh clock — `now` predates play_video, which can take seconds.
+        self._auto_backoff_until = time.monotonic() + AUTO_BACKOFF
         await self._fade("restore")  # a fade-out may have left us at 0
         self._auto_fading = False
         self._auto_near_end = False
@@ -742,64 +911,104 @@ class Daemon:
     # ---------- login ----------
 
     async def _cmd_login(self) -> dict:
-        """The one command that shows a window: sign in, optionally via cookie import.
+        """Log in by copying the session from the user's default browser.
 
-        Fast path: if the profile is already signed in, reply immediately
-        without opening anything. Otherwise relaunch headed, try the silent
-        cookie import, and — if that isn't enough — leave the window up so the
-        user can sign in by hand (the CLI then polls `login_status`).
+        No sign-in window: the cookie import IS the login.  Profile already
+        signed in → instant; the browser holds a session → imported silently;
+        otherwise the default browser opens at music.youtube.com and
+        `login_status` polls the cookie store until the sign-in lands there.
         """
         try:
             await self.ensure_browser()
-            if "music.youtube.com" in (self.page.url or ""):
-                state = await self.page.evaluate(STATE_JS)
-                if state.get("loggedIn"):
-                    return _ok({"loggedIn": True})
-        except Exception:  # noqa: BLE001 — fall through to the visible flow
-            pass
-
-        try:
-            await self.ensure_browser(visible=True)
         except Exception as e:  # noqa: BLE001
             return _err("browser_failed", str(e) or type(e).__name__)
 
-        # Never touch the page mid-sign-in (user may be on accounts.google.com).
-        if "music.youtube.com" in (self.page.url or ""):
-            await self._import_session_cookies()
-            try:
-                await self.page.reload(wait_until="domcontentloaded", timeout=30000)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                state = await self.page.evaluate(STATE_JS)
-                if state.get("loggedIn"):
-                    return _ok({"loggedIn": True})
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                await self.page.bring_to_front()
-            except Exception:  # noqa: BLE001
-                pass
-        self._awaiting_login = True
-        return _ok({"loggedIn": False, "awaiting_user": True})
-
-    async def _cmd_login_status(self) -> dict:
-        """Poll target for the CLI while the user signs in the visible window."""
-        try:
-            await self.ensure_browser()  # relaunch headless if the window was closed
-        except Exception as e:  # noqa: BLE001
-            return _err("browser_failed", str(e) or type(e).__name__)
+        # Fast path: this profile is already signed in.
         try:
             if "music.youtube.com" in (self.page.url or ""):
                 state = await self.page.evaluate(STATE_JS)
                 if state.get("loggedIn"):
-                    self._awaiting_login = False
-                    return _ok({"loggedIn": True})
+                    return _ok({"loggedIn": True, "via": "profile"})
         except Exception:  # noqa: BLE001 — page mid-navigation
             pass
-        if self._awaiting_login and not self._visible:
-            # The login window was closed before the sign-in finished.
-            return _ok({"loggedIn": False, "window_closed": True})
+
+        # Silent import: the session from whatever browser holds one.
+        cookies, status, detail = await self._import_cookies()
+        if status == "permission":
+            return _err("cookie_permission", _permission_hint(detail))
+        if status == "no_browser":
+            return _err(
+                "no_browser",
+                "no Chrome/Brave/Edge/Chromium profile found — install one, "
+                "sign into YouTube Music there, then run ym login again",
+            )
+        if status == "decrypt":
+            return _err(
+                "cookie_decrypt",
+                "read the cookie store but couldn't decrypt it — allow the "
+                "Keychain \u201cSafe Storage\u201d prompt and check Full Disk Access "
+                "(README → Login), then run ym login again",
+            )
+        if cookies:
+            await self._inject_cookies(cookies)
+            if await self._page_signed_in():
+                return _ok({"loggedIn": True, "via": "cookies"})
+
+        # Not signed in yet — open the default browser and wait for it.
+        from .cookies import default_browser, open_in_default_browser
+
+        family, display = await asyncio.to_thread(default_browser)
+        if family is None:
+            return _err(
+                "unsupported_browser",
+                f"{display} can't be read from — sign into YouTube Music in "
+                "Chrome/Brave/Edge/Chromium (make it the default browser), "
+                "then run ym login again",
+            )
+        if self._awaiting_default:
+            # Already opened once — don't spawn a second window.
+            return _ok(
+                {"loggedIn": False, "opened_default": True,
+                 "browser": self._awaiting_default}
+            )
+        opened = await asyncio.to_thread(open_in_default_browser, HOME_URL)
+        if not opened:
+            return _err(
+                "open_failed",
+                f"couldn't open {display} — open {HOME_URL} in it, sign in, "
+                "then run ym login again",
+            )
+        self._awaiting_default = display
+        log.info("login: opened %s at %s, waiting for sign-in", display, HOME_URL)
+        return _ok({"loggedIn": False, "opened_default": True, "browser": display})
+
+    async def _cmd_login_status(self) -> dict:
+        """Poll target for the CLI while the user signs in in their browser."""
+        if not self._awaiting_default:
+            # Nothing in flight — just report the profile's state.
+            try:
+                await self.ensure_browser()
+                if "music.youtube.com" in (self.page.url or ""):
+                    state = await self.page.evaluate(STATE_JS)
+                    if state.get("loggedIn"):
+                        return _ok({"loggedIn": True})
+            except Exception:  # noqa: BLE001 — page mid-navigation
+                pass
+            return _ok({"loggedIn": False})
+
+        # Default-browser mode: re-copy the cookie store each poll — the
+        # sign-in happens out there, and this is how it travels over.
+        try:
+            await self.ensure_browser()
+        except Exception as e:  # noqa: BLE001
+            return _err("browser_failed", str(e) or type(e).__name__)
+        cookies, status, _detail = await self._import_cookies()
+        if status == "ok" and cookies:
+            await self._inject_cookies(cookies)
+            if await self._page_signed_in():
+                log.info("login: signed in via %s", self._awaiting_default)
+                self._awaiting_default = None
+                return _ok({"loggedIn": True})
         return _ok({"loggedIn": False})
 
     # ---------- lifecycle ----------
